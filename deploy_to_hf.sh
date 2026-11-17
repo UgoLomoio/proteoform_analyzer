@@ -47,29 +47,36 @@ command -v git-lfs >/dev/null 2>&1 || git lfs version >/dev/null 2>&1 || \
 command -v huggingface-cli >/dev/null 2>&1 || \
     err "huggingface-cli not found. Run: pip install 'huggingface_hub[cli]'"
 
-# --- 1) clean the tree ------------------------------------------------------
-info "Removing nested .git directories (e.g. _vendored/RFantibody/.git)…"
-find "$ROOT/proteoform_analyzer" -type d -name ".git" -prune -exec rm -rf {} + 2>/dev/null || true
-
-info "Removing __pycache__ / *.pyc…"
-find "$ROOT" -type d -name "__pycache__" -prune -exec rm -rf {} + 2>/dev/null || true
-find "$ROOT" -type f -name "*.pyc" -delete 2>/dev/null || true
-
-# --- 2) git + LFS setup -----------------------------------------------------
-info "Initialising git + LFS…"
-git lfs install --local >/dev/null 2>&1 || git lfs install >/dev/null 2>&1 || true
-# Start from a CLEAN git history every time. If a previous run committed the
-# large binaries WITHOUT LFS (the usual cause of "your push was rejected
-# because it contains binary files"), that bad history would persist and LFS
-# would NOT retroactively rewrite it. Removing .git guarantees the very first
-# `git add` below applies the LFS filters from .gitattributes to every file.
-if [ -d "$ROOT/.git" ]; then
-    info "Removing existing .git to guarantee a clean LFS-tracked history…"
-    rm -rf "$ROOT/.git"
-fi
-git init -q
-# .gitattributes already declares the LFS patterns; make sure it is staged.
+# --- 1) stage a disposable COPY of the tree --------------------------------
+# The deploy must never mutate the research repository: earlier versions did
+# `rm -rf "$ROOT/.git"` and `git init` in place, wiping your local history and
+# any nested checkouts. Instead copy the Space content into a throw-away
+# staging directory and run every git/LFS operation THERE. $ROOT is only ever
+# read from.
 [ -f "$ROOT/.gitattributes" ] || err ".gitattributes missing -- expected LFS config."
+STAGING="$(mktemp -d "${TMPDIR:-/tmp}/pfa-hf-deploy.XXXXXX")"
+cleanup() { rm -rf "$STAGING"; }
+trap cleanup EXIT
+info "Staging a clean copy of the Space in $STAGING …"
+if command -v rsync >/dev/null 2>&1; then
+    rsync -a \
+        --exclude='.git' --exclude='__pycache__' --exclude='*.pyc' \
+        --exclude='*.pyo' --exclude='.venv' --exclude='**/.venv' \
+        "$ROOT"/ "$STAGING"/
+else
+    # cp the whole tree (including dotfiles) then prune VCS/caches IN STAGING.
+    cp -a "$ROOT"/. "$STAGING"/
+    find "$STAGING" -type d -name ".git" -prune -exec rm -rf {} + 2>/dev/null || true
+    find "$STAGING" -type d -name "__pycache__" -prune -exec rm -rf {} + 2>/dev/null || true
+    find "$STAGING" -type d -name ".venv" -prune -exec rm -rf {} + 2>/dev/null || true
+    find "$STAGING" -type f \( -name "*.pyc" -o -name "*.pyo" \) -delete 2>/dev/null || true
+fi
+cd "$STAGING"
+
+# --- 2) git + LFS setup (in the staging copy) ------------------------------
+info "Initialising git + LFS in the staging copy…"
+git lfs install --local >/dev/null 2>&1 || git lfs install >/dev/null 2>&1 || true
+git init -q
 # Stage .gitattributes FIRST so its LFS rules are in effect before any binary
 # is added. This is what makes `git add -A` route binaries through LFS.
 git add .gitattributes
@@ -79,7 +86,7 @@ info "Verifying every BINARY file is matched by an LFS pattern…"
 # (a 2-3 MB ELF binary or .pkl.gz is enough to fail the push), so we must check
 # binary CONTENT, not just files >10 MB. A file is treated as binary if it has
 # a NUL byte in its first 8 KB (git's own heuristic).
-UNTRACKED_BIN="$(python3 - "$ROOT" <<'PY'
+UNTRACKED_BIN="$(python3 - "$STAGING" <<'PY'
 import os, subprocess, sys
 root = sys.argv[1]
 def is_binary(p):
