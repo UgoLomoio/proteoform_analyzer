@@ -127,10 +127,6 @@ def _run_openmm_single(name, pdb_path, md_cfg, md_dir):
                                        1.0 / unit.picoseconds,
                                        md_cfg.timestep_fs * unit.femtoseconds)
     sim = app.Simulation(modeller.topology, system, integrator)
-    sim.reporters.append(app.PDBReporter(os.path.join(out_dir, "trajectory.pdb"), 100))
-    sim.reporters.append(app.StateDataReporter(
-        os.path.join(out_dir, "log.csv"), 100,
-        step=True, time=True, potentialEnergy=True, temperature=True, speed=True))
 
     # Minimize
     sim.context.setPositions(modeller.positions)
@@ -159,6 +155,14 @@ def _run_openmm_single(name, pdb_path, md_cfg, md_dir):
         sim.context.reinitialize(preserveState=True)
         log.info("%s: NPT equilibration, %d steps...", name, npt)
         sim.step(npt)
+
+    # Attach reporters only now, so trajectory.pdb / log.csv (and the RMSD,
+    # RMSF and energy analyses read from them) cover the production run only,
+    # not the minimisation and NVT/NPT equilibration frames.
+    sim.reporters.append(app.PDBReporter(os.path.join(out_dir, "trajectory.pdb"), 100))
+    sim.reporters.append(app.StateDataReporter(
+        os.path.join(out_dir, "log.csv"), 100,
+        step=True, time=True, potentialEnergy=True, temperature=True, speed=True))
 
     log.info("%s: running %d steps...", name, md_cfg.production_steps)
     sim.step(md_cfg.production_steps)
