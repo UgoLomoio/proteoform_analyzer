@@ -208,11 +208,18 @@ def _yaml_spec_to_entities(spec: dict) -> list[dict]:
 
 def _find_cif(out_dir: str) -> str | None:
     """Find a predicted mmCIF in a downloaded API run directory."""
+    # `endswith("_model_0.cif") or endswith(".cif")` makes the first test
+    # redundant: whichever file os.walk yields first wins, which is an
+    # arbitrary model when the run produced several.
+    cifs = []
     for root, _, files in os.walk(out_dir):
         for f in files:
-            if f.endswith("_model_0.cif") or f.endswith(".cif"):
-                return os.path.join(root, f)
-    return None
+            if f.endswith((".cif", ".mmcif")):
+                cifs.append(os.path.join(root, f))
+    if not cifs:
+        return None
+    rank0 = [p for p in cifs if p.endswith("_model_0.cif")]
+    return sorted(rank0 or cifs)[0]
 
 def _find_cached_api_cif(job_name: str) -> str | None:
     """Find a CIF in boltz-api's persistent local run cache.

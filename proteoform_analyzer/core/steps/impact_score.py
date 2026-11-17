@@ -79,6 +79,18 @@ def run_impact_score(config, paths: dict) -> StepResult:
     dock_dir = os.path.join(paths.get("docking", rd), config.docking_engine)
     dock_csv = os.path.join(dock_dir, "docking_summary.csv") if os.path.isdir(dock_dir) else None
     dock_df = _safe_load_csv(dock_csv)
+    # docking_summary.csv holds one row per (structure, ligand). With multi-
+    # ligand screening the per-structure lookups below take .iloc[0] — an
+    # arbitrary ligand, not necessarily the one used for the WT reference — and
+    # the normalization constant pools chemically different ligands into one
+    # scale. Restrict the binding component to a single ligand.
+    if dock_df is not None and "ligand" in dock_df.columns \
+            and dock_df["ligand"].nunique() > 1:
+        _lig = sorted(str(x) for x in dock_df["ligand"].dropna().unique())[0]
+        log.warning("docking_summary.csv contains %d ligands; the impact-score "
+                    "binding component uses '%s' only",
+                    dock_df["ligand"].nunique(), _lig)
+        dock_df = dock_df[dock_df["ligand"].astype(str) == _lig]
 
     # MD
     md_csv = os.path.join(paths.get("molecular_dynamics", rd), "md_summary.csv")
@@ -131,32 +143,26 @@ def run_impact_score(config, paths: dict) -> StepResult:
     # --- Build per-proteoform score table ---
     rows = []
 
-    # Get WT reference values
-    wt_tm = 1.0
+    # Get WT reference values.
+    #
+    # NOTE on the two components that do NOT use a wild-type reference:
+    # Eq. 1 of the manuscript defines c_struct(p) = |1 - TM(w, p)| and
+    # c_dyn(p) = RMSD_final(p) / max_q RMSD_final(q) — neither subtracts a
+    # wild-type value, and the code below matches that definition. The former
+    # `wt_tm` / `wt_rmsd` locals were computed and never used, which reads like
+    # an unfinished wild-type subtraction and invites a "fix" that would
+    # silently redefine the published score. They are removed; the WT rows for
+    # TM-score and RMSD are deliberately not read.
     wt_affinity = None
-    wt_rmsd = 0.0
     wt_ncoms = None
     wt_emb = None
 
     # WT reference rows: exact canonical-WT match only — a PTM-on-WT or
     # proteoform structure must never silently become the baseline.
-    if tm_df is not None and "Mutant" in tm_df.columns and "TM-score" in tm_df.columns:
-        wt_rows = tm_df[tm_df["Mutant"].str.lower().isin(wt_names)]
-        if not wt_rows.empty:
-            wt_tm = float(wt_rows.iloc[0]["TM-score"])
-
     if dock_df is not None and "structure" in dock_df.columns and "affinity_kcal_mol" in dock_df.columns:
         wt_rows = dock_df[dock_df["structure"].str.lower().isin(wt_names)]
         if not wt_rows.empty:
             wt_affinity = float(wt_rows.iloc[0]["affinity_kcal_mol"])
-
-    if md_df is not None and "name" in md_df.columns and "rmsd_final" in md_df.columns:
-        wt_rows = md_df[md_df["name"].str.lower().isin(wt_names)]
-        if not wt_rows.empty:
-            try:
-                wt_rmsd = float(wt_rows.iloc[0]["rmsd_final"])
-            except (ValueError, TypeError):
-                pass
 
     if pcn_df is not None and "structure" in pcn_df.columns:
         wt_rows = pcn_df[pcn_df["structure"].str.lower().isin(wt_names)]
@@ -169,12 +175,39 @@ def run_impact_score(config, paths: dict) -> StepResult:
                     except (ValueError, TypeError):
                         pass
 
+    # WT embedding(s). In a heteromer each subunit has its own WT, and a
+    # mutant's ESM2 distance must be measured from ITS OWN subunit's WT:
+    # HBB-vs-HBA WT differs mostly by subunit identity, which would swamp the
+    # per-variant signal if a single global WT were used. Build a per-subunit
+    # map when the embedding table carries a `subunit` column, and keep the
+    # first WT row as a monomer/legacy fallback.
+    wt_emb_by_subunit = {}
     if esm_df is not None and esm_emb is not None and "label" in esm_df.columns:
-        wt_rows = esm_df[esm_df["label"].str.upper() == "WT"]
+        wt_rows = esm_df[esm_df["label"].astype(str).str.upper() == "WT"]
         if not wt_rows.empty:
             wt_idx = wt_rows.index[0]
             if wt_idx < len(esm_emb):
                 wt_emb = esm_emb[wt_idx]
+            if "subunit" in esm_df.columns:
+                for idx in wt_rows.index:
+                    if idx < len(esm_emb):
+                        su = str(wt_rows.loc[idx, "subunit"])
+                        wt_emb_by_subunit.setdefault(su, esm_emb[idx])
+
+    _esm_key_col = ("structure" if (esm_df is not None
+                                    and "structure" in esm_df.columns) else "label")
+
+    def _wt_emb_for(structure_name):
+        """WT embedding to compare ``structure_name`` against: its own
+        subunit's WT when known, else the global WT fallback."""
+        if (wt_emb_by_subunit and esm_df is not None
+                and "subunit" in esm_df.columns):
+            r = esm_df[esm_df[_esm_key_col] == structure_name]
+            if not r.empty:
+                su = str(r.iloc[0]["subunit"])
+                if su in wt_emb_by_subunit:
+                    return wt_emb_by_subunit[su]
+        return wt_emb
 
     # Compute max values for normalization
     max_affinity_shift = 1.0
@@ -199,8 +232,18 @@ def run_impact_score(config, paths: dict) -> StepResult:
                     break
 
     max_emb_dist = 1.0
-    if esm_emb is not None and wt_emb is not None:
-        dists = [np.linalg.norm(emb - wt_emb) for emb in esm_emb]
+    if esm_emb is not None and (wt_emb is not None or wt_emb_by_subunit):
+        dists = []
+        for nm in all_names:
+            w = _wt_emb_for(nm)
+            if w is None:
+                continue
+            r = esm_df[esm_df[_esm_key_col] == nm] if esm_df is not None else None
+            if r is None or r.empty:
+                continue
+            idx = r.index[0]
+            if idx < len(esm_emb):
+                dists.append(float(np.linalg.norm(esm_emb[idx] - w)))
         max_emb_dist = max(max(dists), 0.1) if dists else 1.0
 
     for name in all_names:
@@ -213,9 +256,9 @@ def run_impact_score(config, paths: dict) -> StepResult:
                 tm = float(row.iloc[0]["TM-score"])
                 scores["structural"] = abs(1.0 - tm)
             else:
-                scores["structural"] = 0.0
+                scores["structural"] = float("nan")  # not measured (see note below)
         else:
-            scores["structural"] = 0.0
+            scores["structural"] = float("nan")  # not measured (see note below)
 
         # Binding: |affinity_WT - affinity_mut| / max_shift
         if dock_df is not None and "structure" in dock_df.columns and "affinity_kcal_mol" in dock_df.columns and wt_affinity is not None:
@@ -225,11 +268,11 @@ def run_impact_score(config, paths: dict) -> StepResult:
                     aff = float(row.iloc[0]["affinity_kcal_mol"])
                     scores["binding"] = abs(wt_affinity - aff) / max_affinity_shift
                 except (ValueError, TypeError):
-                    scores["binding"] = 0.0
+                    scores["binding"] = float("nan")  # not measured (see note below)
             else:
-                scores["binding"] = 0.0
+                scores["binding"] = float("nan")  # not measured (see note below)
         else:
-            scores["binding"] = 0.0
+            scores["binding"] = float("nan")  # not measured (see note below)
 
         # Dynamics: RMSD_final / max_RMSD
         if md_df is not None and "name" in md_df.columns and "rmsd_final" in md_df.columns:
@@ -239,11 +282,11 @@ def run_impact_score(config, paths: dict) -> StepResult:
                     rmsd = float(row.iloc[0]["rmsd_final"])
                     scores["dynamics"] = rmsd / max_rmsd
                 except (ValueError, TypeError):
-                    scores["dynamics"] = 0.0
+                    scores["dynamics"] = float("nan")  # not measured (see note below)
             else:
-                scores["dynamics"] = 0.0
+                scores["dynamics"] = float("nan")  # not measured (see note below)
         else:
-            scores["dynamics"] = 0.0
+            scores["dynamics"] = float("nan")  # not measured (see note below)
 
         # Network: |n_coms_WT - n_coms_mut| / max_change
         if pcn_df is not None and "structure" in pcn_df.columns and wt_ncoms is not None:
@@ -256,26 +299,33 @@ def run_impact_score(config, paths: dict) -> StepResult:
                             scores["network"] = abs(wt_ncoms - ncoms) / max_ncoms_change
                             break
                         except (ValueError, TypeError):
-                            scores["network"] = 0.0
+                            scores["network"] = float("nan")  # not measured (see note below)
             else:
-                scores["network"] = 0.0
+                scores["network"] = float("nan")  # not measured (see note below)
         else:
-            scores["network"] = 0.0
+            scores["network"] = float("nan")  # not measured (see note below)
 
-        # Sequence: euclidean(emb_WT, emb_mut) / max_dist
-        if esm_df is not None and esm_emb is not None and wt_emb is not None and "label" in esm_df.columns:
-            row = esm_df[esm_df["label"] == name]
+        # Sequence: euclidean(emb_WT, emb_mut) / max_dist, measured against the
+        # mutant's OWN subunit WT (see _wt_emb_for).
+        _wt_e = _wt_emb_for(name) if (esm_df is not None and esm_emb is not None
+                                      and "label" in esm_df.columns) else None
+        if _wt_e is not None:
+            # Join on the canonical structure stem when the embedding table
+            # carries one. The "label" column holds mutation strings
+            # ("A65D", "WT"), which never equal a structure name such as
+            # "Mut_P02766_A65D-tetramer", so this lookup used to miss every row.
+            row = esm_df[esm_df[_esm_key_col] == name]
             if not row.empty:
                 idx = row.index[0]
                 if idx < len(esm_emb):
-                    dist = np.linalg.norm(esm_emb[idx] - wt_emb)
+                    dist = np.linalg.norm(esm_emb[idx] - _wt_e)
                     scores["sequence"] = dist / max_emb_dist
                 else:
-                    scores["sequence"] = 0.0
+                    scores["sequence"] = float("nan")  # not measured (see note below)
             else:
-                scores["sequence"] = 0.0
+                scores["sequence"] = float("nan")  # not measured (see note below)
         else:
-            scores["sequence"] = 0.0
+            scores["sequence"] = float("nan")  # not measured (see note below)
 
         # Store raw per-component scores; composite is computed after we know
         # which components are informative across the whole proteoform set.
@@ -302,8 +352,11 @@ def run_impact_score(config, paths: dict) -> StepResult:
     informative_cols = []
     degenerate_cols = []
     for c in present_cols:
-        col = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
-        # informative if there is spread AND it is not all-zero
+        # Judge discrimination only on the proteoforms that actually HAVE a
+        # value. fillna(0.0) made a component whose measurement failed for some
+        # panel members look informative purely because of the missing-data
+        # zeros it injected.
+        col = pd.to_numeric(df[c], errors="coerce").dropna()
         if col.nunique(dropna=True) > 1 and float(col.abs().sum()) > 0.0:
             informative_cols.append(c)
         else:
@@ -321,19 +374,30 @@ def run_impact_score(config, paths: dict) -> StepResult:
         eff_weights = {}
 
     if eff_weights:
-        df["composite"] = sum(
-            pd.to_numeric(df[c], errors="coerce").fillna(0.0) * w
-            for c, w in eff_weights.items()
-        )
+        # Per-proteoform active set. A component that was never measured for
+        # this proteoform (failed MD trajectory, failed docking, missing PCN
+        # row) is EXCLUDED and the surviving weights are renormalized for that
+        # row. Substituting 0.0 scored a failed measurement as "no
+        # perturbation" — the minimum of the scale — which silently ranks every
+        # proteoform whose measurement failed below every proteoform whose
+        # measurement succeeded.
+        vals = {c: pd.to_numeric(df[c], errors="coerce") for c in eff_weights}
+        wsum = sum(vals[c].notna() * w for c, w in eff_weights.items())
+        acc = sum(vals[c].fillna(0.0) * w for c, w in eff_weights.items())
+        df["composite"] = (acc / wsum).where(wsum > 0)
+        df["n_components_used"] = sum(vals[c].notna().astype(int)
+                                      for c in eff_weights)
     else:
-        # Nothing informative at all -> honest all-zero composite (GUI drops these rows)
-        df["composite"] = 0.0
+        # Nothing informative at all -> no composite is defined (not zero).
+        df["composite"] = float("nan")
+        df["n_components_used"] = 0
 
     # Sort by composite score descending
     df = df.sort_values("composite", ascending=False).reset_index(drop=True)
 
     # Reorder columns
-    cols = ["proteoform", "structural", "binding", "dynamics", "network", "sequence", "composite"]
+    cols = ["proteoform", "structural", "binding", "dynamics", "network",
+            "sequence", "composite", "n_components_used"]
     df = df[[c for c in cols if c in df.columns]]
 
     out_dir = paths.get("impact", os.path.join(rd, "impact_scores"))
@@ -351,6 +415,8 @@ def run_impact_score(config, paths: dict) -> StepResult:
                 "used": c in informative_cols,
                 "effective_weight": eff_weights.get(c, 0.0),
                 "configured_weight": weights.get(c, 0.0),
+                "n_measured": int(pd.to_numeric(df[c], errors="coerce").notna().sum()),
+                "n_missing": int(pd.to_numeric(df[c], errors="coerce").isna().sum()),
             }
             for c in present_cols
         ]

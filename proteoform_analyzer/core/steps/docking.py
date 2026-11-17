@@ -10,6 +10,7 @@ vina to get binding affinities (kcal/mol) across variants.
 """
 from __future__ import annotations
 
+import copy
 import os
 import sys
 import shutil
@@ -101,10 +102,13 @@ def _sdf_to_pdbqt(sdf_path: str, pdbqt_path: str) -> bool:
     except Exception as e:
         log.warning("meeko SDF->PDBQT failed: %s", e)
 
-    # Fallback: obabel (may need format fix for vina)
+    # Fallback: obabel (may need format fix for vina).
+    # NOTE: no -xr here. -xr writes a RIGID pdbqt (it is the *receptor* flag);
+    # applied to a ligand it strips every rotatable bond, so Vina docks a frozen
+    # conformer and the affinity is not comparable with a flexible-ligand run.
     try:
         import subprocess
-        r = subprocess.run(["obabel", sdf_path, "-O", pdbqt_path, "-xr"],
+        r = subprocess.run(["obabel", sdf_path, "-O", pdbqt_path],
                            capture_output=True, text=True, timeout=60)
         if os.path.exists(pdbqt_path) and os.path.getsize(pdbqt_path) > 0:
             return True
@@ -195,7 +199,8 @@ def _fetch_ref_pdb(pdb_id: str, cache_dir: str = "/tmp/ref_pdbs") -> str:
     return fetch_reference_pdb(pdb_id, cache_dir)
 
 
-def _binding_site_center(pdb_path: str, ligand_name: str = None) -> tuple[tuple, float]:
+def _binding_site_center(pdb_path: str, ligand_name: str = None,
+                         config=None, paths=None) -> tuple[tuple, float, str]:
     """Compute the binding-site center for docking.
 
     If a known binding site is available (e.g., voxelotor in PDB 5E83), the center
@@ -210,6 +215,54 @@ def _binding_site_center(pdb_path: str, ligand_name: str = None) -> tuple[tuple,
 
     parser = PDBParser(QUIET=True)
     target = parser.get_structure("t", pdb_path)[0]
+
+    # 1. Use the site the pocket step already predicted for THIS structure.
+    #    Without this the Vina path ignores pocket_predictions.csv and every
+    #    config.binding_site_* setting, so the documented reference /
+    #    P2Rank / alpha-sphere / user strategies never influence docking.
+    stem = (os.path.basename(pdb_path)[:-4]
+            if pdb_path.endswith(".pdb") else None)
+    if paths and stem:
+        pocket_csv = os.path.join(
+            paths.get("pockets",
+                      os.path.join(paths.get("results", ""), "pockets")),
+            "pocket_predictions.csv")
+        if os.path.exists(pocket_csv):
+            try:
+                pdf = pd.read_csv(pocket_csv)
+                hit = pdf[pdf["structure"].astype(str) == stem]
+                if not hit.empty and str(hit.iloc[0].get("method")) != "geometric":
+                    r0 = hit.iloc[0]
+                    center = (float(r0["center_x"]), float(r0["center_y"]),
+                              float(r0["center_z"]))
+                    box = float(r0.get("box_size") or 24.0)
+                    log.info("Docking box for %s taken from the pocket step "
+                             "(method=%s)", stem, r0.get("method"))
+                    return center, box, f"pocket:{r0.get('method')}"
+            except Exception as e:
+                log.warning("Could not use %s (%s); continuing", pocket_csv, e)
+
+    # 2. Explicit user-specified site.
+    if config is not None:
+        if getattr(config, "binding_site_center", None):
+            c = config.binding_site_center
+            return ((float(c[0]), float(c[1]), float(c[2])),
+                    float(getattr(config, "binding_site_box_size", 24.0)),
+                    "user:center")
+        if getattr(config, "binding_site_residues", None):
+            sel = {str(r).strip() for r in config.binding_site_residues}
+            ucoords = [res["CA"].get_coord() for chain in target
+                       for res in chain
+                       if res.id[0] == " " and "CA" in res
+                       and f"{chain.id}:{res.id[1]}" in sel]
+            if ucoords:
+                c = np.array(ucoords).mean(axis=0)
+                return (tuple(c),
+                        float(getattr(config, "binding_site_box_size", 24.0)),
+                        "user:residues")
+            log.warning("None of config.binding_site_residues matched %s; "
+                        "continuing with the reference/geometric tiers",
+                        stem or pdb_path)
 
     # Determine ligand name from the file name if not provided
     if ligand_name is None:
@@ -272,7 +325,7 @@ def _binding_site_center(pdb_path: str, ligand_name: str = None) -> tuple[tuple,
             log.info("Binding site from ref %s: center=(%.2f, %.2f, %.2f), box=%.1f A, align RMSD=%.2f",
                      site_info["ref_pdb_id"], center[0], center[1], center[2],
                      box_size, sup.rms)
-            return tuple(center), box_size
+            return tuple(center), box_size, f"reference:{site_info['ref_pdb_id']}"
         except Exception as e:
             log.warning("Known binding site failed (%s); falling back to geometric center", e)
 
@@ -284,8 +337,14 @@ def _binding_site_center(pdb_path: str, ligand_name: str = None) -> tuple[tuple,
                 coords.append(res["CA"].get_coord())
     coords = np.array(coords)
     center = tuple(coords.mean(axis=0))
-    log.info("Using geometric center: (%.2f, %.2f, %.2f), box=20.0 A", *center)
-    return center, 20.0
+    # The geometric centre of a multimer is not a binding site (the manuscript
+    # says so explicitly). Warn loudly and tag the row, so a run that silently
+    # docked into the middle of the assembly is identifiable afterwards.
+    log.warning("No binding site could be resolved for %s; docking into the "
+                "GEOMETRIC CENTRE of the structure (%.2f, %.2f, %.2f), "
+                "box=20.0 A. These scores are not site-specific.",
+                os.path.basename(pdb_path), *center)
+    return center, 20.0, "geometric"
 
 
 def _run_vina(receptor_pdbqt, ligand_pdbqt, center, size, out_dir, name):
@@ -300,7 +359,12 @@ def _run_vina(receptor_pdbqt, ligand_pdbqt, center, size, out_dir, name):
            "--center_x", str(center[0]), "--center_y", str(center[1]),
            "--center_z", str(center[2]),
            "--size_x", str(size), "--size_y", str(size), "--size_z", str(size),
-           "--out", out_pdbqt, "--exhaustiveness", "8", "--num_modes", "5"]
+           "--out", out_pdbqt, "--exhaustiveness", "8", "--num_modes", "5",
+           # Vina's Monte-Carlo search is stochastic. Without a fixed seed the
+           # same receptor/ligand pair scores differently from run to run by
+           # more than the variant-to-variant differences being compared, so
+           # the resulting ranking is not reproducible.
+           "--seed", str(int(os.environ.get("PROTEOFORM_VINA_SEED", "42")))]
     log.info("vina: %s", " ".join(cmd))
     try:
         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -560,7 +624,12 @@ def _run_boltz2_dock(config, paths, pdbs) -> StepResult:
                         if local_bin:
                             backend = "local"
                             job_out = os.path.join(out_dir, "local", job_label)
-                            cfg_local = config
+                            # Copy before mutating: assigning to `config`
+                            # overwrote boltz2.use_msa_server for the rest of
+                            # the process, changing how later steps (and any
+                            # subsequent run in the same GUI session) fold.
+                            cfg_local = copy.copy(config)
+                            cfg_local.boltz2 = copy.copy(config.boltz2)
                             cfg_local.boltz2.use_msa_server = config.boltz2.dock_use_msa_server
                             cif = _run_local_boltz(local_bin, yaml_path, job_out, cfg_local)
                             if cif:
@@ -583,8 +652,9 @@ def _run_boltz2_dock(config, paths, pdbs) -> StepResult:
                 results.append(row)
             else:  # local backend (synchronous)
                 job_out = os.path.join(out_dir, "local", job_label)
-                # local boltz uses dock_use_msa_server flag
-                cfg_local = config
+                # local boltz uses dock_use_msa_server flag (on a COPY: see above)
+                cfg_local = copy.copy(config)
+                cfg_local.boltz2 = copy.copy(config.boltz2)
                 cfg_local.boltz2.use_msa_server = config.boltz2.dock_use_msa_server
                 cif = _run_local_boltz(local_bin, yaml_path, job_out, cfg_local)
                 if cif:
@@ -737,14 +807,16 @@ def run_docking(config, paths: dict) -> StepResult:
 
                 affinities = []
                 complex_pdb = None
+                site_method = "unknown"
                 for i, snap_pdb in enumerate(snapshots):
                     snap_name = f"{name}_snap{i}" if len(snapshots) > 1 else name
                     rec_pdbqt = os.path.join(lig_out_dir, f"{snap_name}_receptor.pdbqt")
                     if not _pdb_to_pdbqt(snap_pdb, rec_pdbqt):
                         continue
                     outputs.append(rec_pdbqt)
-                    center, box_size = _binding_site_center(
-                        snap_pdb, ligand_name=lig_name)
+                    center, box_size, site_method = _binding_site_center(
+                        snap_pdb, ligand_name=lig_name, config=config,
+                        paths=paths)
                     aff, logf = _run_vina(rec_pdbqt, lig_pdbqt, center, box_size,
                                           lig_out_dir, snap_name)
                     if logf:
@@ -771,6 +843,7 @@ def run_docking(config, paths: dict) -> StepResult:
                         "affinity_kcal_mol": mean_aff,
                         "affinity_std": std_aff,
                         "n_snapshots": len(affinities),
+                        "site_method": site_method,
                         "ensemble": True,
                         "complex_pdb": complex_pdb,
                     })
@@ -788,7 +861,8 @@ def run_docking(config, paths: dict) -> StepResult:
                     log.warning("receptor prep failed for %s", name)
                     continue
                 outputs.append(rec_pdbqt)
-                center, box_size = _binding_site_center(pdb, ligand_name=lig_name)
+                center, box_size, site_method = _binding_site_center(
+                    pdb, ligand_name=lig_name, config=config, paths=paths)
                 aff, logf = _run_vina(rec_pdbqt, lig_pdbqt, center, box_size,
                                       lig_out_dir, name)
                 if logf:
@@ -805,6 +879,7 @@ def run_docking(config, paths: dict) -> StepResult:
                         outputs.append(complex_pdb)
                 results.append({"structure": name, "ligand": os.path.basename(ligand_sdf),
                                 "affinity_kcal_mol": aff, "ensemble": False,
+                                "site_method": site_method,
                                 "complex_pdb": complex_pdb})
                 log.info("%s/%s: affinity = %s kcal/mol", lig_name, name, aff)
 

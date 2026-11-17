@@ -143,8 +143,18 @@ def run_pcn(config, paths: dict) -> StepResult:
         if cons and config.uniprot_ids:
             cons_df = cons[0]
             wt_name = next((n for n in df["structure"] if n.lower().startswith("wt")), None)
-            if wt_name and "betweenness" in centrality:
-                vals = centrality["betweenness"]
+            # `centrality` here is the loop variable left over from the LAST
+            # structure processed above, so the figure titled
+            # "Betweenness centrality - <WT>" actually showed some mutant's
+            # profile. Recompute it for the WT structure.
+            wt_centrality = {}
+            if wt_name:
+                wt_pdb = next((p for p in pdbs
+                               if os.path.basename(p)[:-4] == wt_name), None)
+                if wt_pdb:
+                    wt_centrality, _ = _centrality(wt_pdb, pcn_miner, paths)
+            if wt_name and "betweenness" in wt_centrality:
+                vals = wt_centrality["betweenness"]
                 # split by chain
                 plt.figure(figsize=(10, 5))
                 plt.plot(list(vals.values()) if isinstance(vals, dict) else vals, c="purple")

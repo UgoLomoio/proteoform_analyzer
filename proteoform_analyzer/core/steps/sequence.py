@@ -10,7 +10,6 @@ import json
 import logging
 import requests
 import pandas as pd
-import gradio as gr
 from ..pipeline import StepResult
 
 log = logging.getLogger("proteoform_analyzer.sequence")
@@ -497,6 +496,11 @@ def _fetch_mutations_from_uniprot(uniprot_ids_text: str):
     UID. Does not cap, duplicate, redistribute, or append WT: that belongs to
     fetch_sequences_and_mutations().
     """
+    # Imported here, not at module scope: this is the only Gradio-dependent
+    # helper in the file, and a module-level import makes the whole sequence
+    # step (and therefore the pipeline) unimportable in a headless/CLI or
+    # container install that does not ship Gradio.
+    import gradio as gr
     if not uniprot_ids_text or not uniprot_ids_text.strip():
         raise gr.Error("Please enter at least one UniProt accession.")
 
@@ -562,14 +566,16 @@ def fetch_sequences_and_mutations(config, paths: dict) -> StepResult:
     sequences = []
     all_mutation_lists = []
     consequences_dfs = []
-    for uid in config.uniprot_ids:
+    for idx, uid in enumerate(config.uniprot_ids):
         fasta_path = _download_fasta(uid, paths["input"])
         seq = read_fasta(fasta_path)
         sequences.append(seq)
         log.info("%s: sequence length %d", uid, len(seq))
 
-        # mutation list: use config if provided, else fetch from UniProt
-        idx = config.uniprot_ids.index(uid)
+        # mutation list: use config if provided, else fetch from UniProt.
+        # (.index(uid) returned 0 for every copy of a repeated UniProt id, so
+        # the second copy of a subunit silently reused the first one's
+        # mutation list; the loop counter is correct for all cases.)
         if config.mutations and idx < len(config.mutations) and config.mutations[idx]:
             muts = config.mutations[idx]
             muts = filter_mutation_list(muts, seq)

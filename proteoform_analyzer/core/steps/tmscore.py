@@ -29,8 +29,14 @@ _TMALIGN = _PACKAGE_ROOT / "_vendored" / "tmalign_exe" / "TMalign_cpp"
 
 def _save_ca_pdb_with_ter(source: str, destination: str) -> None:
     """
-    Write a CA-only PDB, keeping all chains and inserting TER between them.
-    This format is accepted by TMalign for multi-chain structures.
+    Write a CA-only PDB keeping all chains, with NO TER/ENDMDL between chains.
+
+    TMalign's default ``-ter 3`` treats a TER record, an END record *or a
+    change of chain id* as the end of the chain and then aligns only that
+    first chain. Writing TER between chains therefore reduced every
+    "assembly" TM-score to a chain-A-only comparison. The chains are written
+    back-to-back here and the caller passes ``-ter 0`` so the whole assembly
+    is read as one chain (``-split 0`` is TMalign's default).
     """
     from Bio.PDB import PDBParser
 
@@ -54,8 +60,7 @@ def _save_ca_pdb_with_ter(source: str, destination: str) -> None:
                     )
                     out.write(line)
                     atom_serial += 1
-                out.write("TER\n")
-            out.write("END\n")
+        out.write("END\n")
 
 
 def _parse_tm_score(lines: list[str]) -> Optional[float]:
@@ -90,7 +95,10 @@ def _run_tmalign_binary(a: str, b: str, args: str = "") -> Optional[float]:
         _save_ca_pdb_with_ter(a, mobile_tmp)
         _save_ca_pdb_with_ter(b, target_tmp)
 
-        command = [str(_TMALIGN), mobile_tmp, target_tmp, "-m", matrix_tmp, *args.split()]
+        # -ter 0: read the whole file (all chains) instead of stopping at the
+        # first chain break. Without it TMalign silently compares chain A only.
+        command = [str(_TMALIGN), mobile_tmp, target_tmp, "-m", matrix_tmp,
+                   "-ter", "0", *args.split()]
         log.debug("Running TMalign: %s", command)
 
         process = subprocess.run(
@@ -150,8 +158,13 @@ def _tmscore_fallback(a: str, b: str) -> float:
     sup.set_atoms(fixed, moving)
     coords_a = np.asarray([atom.get_coord() for atom in fixed])
     coords_b = np.asarray([atom.get_coord() for atom in moving])
-    # Apply superposition to moving set
-    coords_b = (coords_b - sup.rotran[1]) @ sup.rotran[0]
+    # Apply the superposition to the moving set. Bio.PDB's Superimposer
+    # defines the transform as ``moving @ rot + tran``; the previous
+    # ``(moving - tran) @ rot`` applied neither that transform nor its inverse,
+    # so the distances below came from an essentially unsuperposed pair of
+    # coordinate sets and the returned "TM-score" was wrong.
+    rot, tran = sup.rotran
+    coords_b = coords_b @ rot + tran
 
     distances = np.linalg.norm(coords_a - coords_b, axis=1)
     d0 = 1.24 * (n - 15) ** (1.0 / 3.0) - 1.8 if n > 15 else 0.5
@@ -166,6 +179,11 @@ def _score(a: str, b: str, args: str, use_binary: bool) -> float:
         score = _run_tmalign_binary(a, b, args)
         if score is not None:
             return score
+    log.warning("TM-align unavailable or failed for %s vs %s; falling back to "
+                "the approximate CA superposition estimate, which is NOT a "
+                "TM-align score (no optimal-superposition search, residues "
+                "paired by index)",
+                os.path.basename(a), os.path.basename(b))
     return _tmscore_fallback(a, b)
 
 
