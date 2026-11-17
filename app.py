@@ -155,6 +155,8 @@ def ensure_rfantibody_weights():
     leaving it in place) means the download never runs (interface audit #8).
     Clear an empty/partial directory first, then let the script create it.
     """
+    if os.environ.get("PROTEOFORM_SKIP_WEIGHTS"):
+        return  # explicit opt-out (e.g. the CPU Docker image, which has no GPU)
     if not DOWNLOAD_SCRIPT.is_file():
         return  # RFantibody not vendored
     if all((WEIGHTS_DIR / f).is_file() for f in _RFANTIBODY_WEIGHTS):
