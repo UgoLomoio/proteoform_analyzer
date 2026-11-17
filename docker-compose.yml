@@ -1,0 +1,85 @@
+# ============================================================================
+# Proteoform Analyzer -- docker compose (two services, one per Dockerfile target)
+#
+#   docker compose up --build cpu        # CPU image  -> http://localhost:7860
+#   docker compose up --build gpu        # GPU image  (NVIDIA driver >= 570 +
+#                                        #             NVIDIA Container Toolkit)
+#   docker compose run --rm cpu cli run --fast --protein hemoglobin
+#
+# Both services publish container port 7860 on ${PROTEOFORM_PORT:-7860}; they
+# sit in separate profiles so a plain `docker compose up` starts neither by
+# accident and the two never compete for the port. Naming a service on the
+# command line activates its profile.
+#
+# Optional settings (shell env or a .env file next to this file):
+#   PROTEOFORM_PORT  host port                          (default 7860)
+#   RESULTS_DIR      host dir bind-mounted at /app/results
+#                    (default: the named volume `results`)
+#   FOLDX_DIR        host dir with your FoldX binary renamed to `foldx`
+#                    + rotabase.txt, mounted read-only at /opt/foldx (on PATH)
+#                    (default: an empty named volume -> FoldX steps skip)
+#   FOLDX_BINARY     explicit binary path inside the container, e.g.
+#                    /opt/foldx/foldx_20251209 (only if not named `foldx`)
+#   BOLTZ_API_KEY    hosted Boltz-2 API key (passed through when set)
+#   DOWNLOAD_WEIGHTS gpu build arg: bake RFAntibody weights (default true)
+# ============================================================================
+name: proteoform-analyzer
+
+x-app: &app
+  restart: unless-stopped
+  ports:
+    - "${PROTEOFORM_PORT:-7860}:7860"
+  environment:
+    PROTEOFORM_ZEROGPU: "0"
+    PORT: "7860"
+    # passthrough: set in the container only if set in your shell / .env
+    BOLTZ_API_KEY:
+    FOLDX_BINARY:
+  volumes:
+    - ${RESULTS_DIR:-results}:/app/results
+    # ESM2 checkpoints (torch hub, ~2.5 GB), matplotlib and numba caches
+    - cache:/home/app/.cache
+    - ${FOLDX_DIR:-foldx-none}:/opt/foldx:ro
+  shm_size: "2gb"
+
+services:
+  cpu:
+    <<: *app
+    profiles: ["cpu"]
+    image: proteoform-analyzer:cpu
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: cpu
+
+  gpu:
+    <<: *app
+    profiles: ["gpu"]
+    image: proteoform-analyzer:gpu
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: gpu
+      args:
+        DOWNLOAD_WEIGHTS: ${DOWNLOAD_WEIGHTS:-true}
+    volumes:
+      - ${RESULTS_DIR:-results}:/app/results
+      - cache:/home/app/.cache
+      - ${FOLDX_DIR:-foldx-none}:/opt/foldx:ro
+      # RFAntibody weights persist here when the image was built with
+      # DOWNLOAD_WEIGHTS=false (filled on first antibody run); with baked-in
+      # weights the volume is initialised from the image on first start.
+      - rfantibody-weights:/app/proteoform_analyzer/_vendored/RFantibody/weights
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  results:
+  cache:
+  foldx-none:
+  rfantibody-weights:

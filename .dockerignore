@@ -1,27 +1,53 @@
-# Version control / CI
-.git
-.gitattributes
+# ============================================================================
+# Docker build context for ./Dockerfile -- DEFAULT-DENY.
+# Only the paths re-included with `!` below are sent to the daemon; everything
+# else (.git, manuscripts/PDFs, Space deployment files, tests, caches, local
+# results) never enters the context. Later rules override earlier ones.
+# ============================================================================
+*
 
-# Python caches and virtualenvs (the shipped RFantibody .venv is
-# machine-specific; `uv sync` recreates it at image build time)
+# --- what the image needs ----------------------------------------------------
+!app.py
+!input/
+!docker/
+!proteoform_analyzer/
+
+# --- prune inside the re-included trees --------------------------------------
+# VCS metadata, Python caches, machine-specific virtualenvs (the RFantibody
+# .venv is recreated by `uv sync --frozen` at build time)
+**/.git
 **/__pycache__
-**/*.pyc
-**/*.pyo
-.venv
+**/*.py[cod]
 **/.venv
+**/*.egg-info
+**/build
+**/.pytest_cache
+**/.ruff_cache
+**/.ipynb_checkpoints
+**/.DS_Store
+**/*.swp
 
-# Local run outputs
-results/
-**/outputs/
-proteoform_analyzer/_vendored/RFantibody/scripts/examples/example_outputs/
+# documents / images that are not runtime assets
+**/*.pdf
+proteoform_analyzer/_vendored/RFantibody/github_image.png
 
-# Test artifacts not needed at runtime
-proteoform_analyzer/_vendored/RFantibody/test/
+# local run outputs
+**/results
+**/outputs
+**/smoke_test_nanobody
 
-# Docs build artifacts
-docs/*.pdf
-docs/_build/
+# RFAntibody: tests, example OUTPUTS (123 MB) and weights (downloaded at build
+# time behind DOWNLOAD_WEIGHTS). example_inputs/ (antibody frameworks) is KEPT.
+proteoform_analyzer/_vendored/RFantibody/test
+proteoform_analyzer/_vendored/RFantibody/scripts/examples/example_outputs
+proteoform_analyzer/_vendored/RFantibody/weights
 
-# OS / editor noise
-.DS_Store
-*.swp
+# FoldX must never be baked into an image (licence forbids redistribution);
+# mount it at run time instead.
+**/foldx*
+**/FoldX*
+
+# patch / editor leftovers
+**/*.orig
+**/*.rej
+**/*.bak

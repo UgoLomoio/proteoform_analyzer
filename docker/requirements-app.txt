@@ -1,0 +1,78 @@
+# ============================================================================
+# Proteoform Analyzer -- Docker image: torch-agnostic application dependencies
+# ----------------------------------------------------------------------------
+# Shared by BOTH image targets. Do not install this file on its own: install
+# requirements-cpu.txt or requirements-gpu.txt, which include it and add the
+# matching torch / torch-scatter build. The full transitive closure is pinned
+# in constraints-{cpu,gpu}.txt (generated from `pip install --dry-run --report`
+# on CPython 3.11 / linux x86_64).
+#
+# Target interpreter: CPython 3.11 (same as the Hugging Face Space).
+# This file is NOT used by the Space; the Space builds from ../requirements.txt.
+# ============================================================================
+
+# --- scientific core --------------------------------------------------------
+numpy==2.3.5
+scipy==1.17.1
+scikit-learn==1.9.1
+# pandas held below 3.0: the app code was written against the 2.x API, and
+# gradio 5.x supports pandas 2.x.
+pandas==2.3.3
+networkx==3.6.1
+
+# --- structural biology / cheminformatics -----------------------------------
+# biopython >= 1.84 is required for numpy 2.x. Vendored DiffSBDD ships its own
+# three_to_one() helper, so the 1.80 API removal does not affect it.
+biopython==1.85
+rdkit==2026.9.2
+gemmi==0.7.5
+meeko==0.8.0
+# `from openbabel import openbabel` (DiffSBDD); the `obabel` CLI used by the
+# docking step comes from the apt package `openbabel`.
+openbabel-wheel==3.1.1.23
+# Imported by vendored ptmpsi. Not on PyPI; pinned to a commit (needs git at build).
+xyz2mol @ git+https://github.com/jensengroup/xyz2mol.git@9ec591dd01bb4793fc221c526d5f7a19c05d0aca
+
+# --- ESM2 / UMAP -------------------------------------------------------------
+fair-esm==2.0.0
+umap-learn==0.6.0
+
+# --- protein contact networks (louvain / leiden / infomap) -------------------
+cdlib==0.4.1
+igraph==1.0.0
+leidenalg==0.12.0
+infomap==2.16.0
+# silences infomap's native stdout; without it the infomap algorithm is skipped
+wurlitzer==3.1.1
+
+# --- visualisation -----------------------------------------------------------
+matplotlib==3.11.2
+seaborn==0.13.2
+plotly==6.9.0
+ImageIO==2.38.2
+
+# --- Gradio UI: same version as the Space (README front-matter sdk_version) --
+gradio==5.39.0
+
+# --- utilities ---------------------------------------------------------------
+requests==2.34.2
+PyYAML==6.0.3
+tqdm==4.70.1
+
+# --- molecular dynamics ------------------------------------------------------
+OpenMM==8.6.1
+mdtraj==1.11.1.post2
+
+# --- MHC-I epitopes (MHCflurry >= 2.2 is PyTorch-based; 2.3.16 is the newest
+#     release that still accepts pandas < 3). Models are fetched separately
+#     with `mhcflurry-downloads fetch models_class1_presentation`.
+mhcflurry==2.3.16
+
+# --- ThermoMPNN (default ddG tier) + DiffSBDD ligand design ------------------
+omegaconf==2.3.1
+pytorch-lightning==2.6.6
+torchmetrics==1.9.0
+wandb==0.31.0
+
+# --- hosted Boltz-2 API client (enabled by BOLTZ_API_KEY) --------------------
+boltz-api==0.50.0
