@@ -32,6 +32,23 @@ def _print_callback(step: str, status: str, message: str):
     print(f"{flag} {step}: {message}", flush=True)
 
 
+def _parse_steps(raw):
+    """Parse a --steps value: strip whitespace and reject typos.
+
+    A silently-skipped unknown step (interface audit #25) hides a typo that
+    drops the whole run; error out instead.
+    """
+    if not raw:
+        return None
+    steps = [s.strip() for s in raw.split(",") if s.strip()]
+    unknown = [s for s in steps if s not in STEP_REGISTRY]
+    if unknown:
+        raise SystemExit(
+            f"Unknown step(s): {', '.join(unknown)}. "
+            f"Valid steps: {', '.join(STEP_REGISTRY)}")
+    return steps
+
+
 def cmd_list_steps(args):
     print("Available pipeline steps:")
     for name, (desc, _) in STEP_REGISTRY.items():
@@ -66,8 +83,15 @@ def cmd_run(args):
         if args.mutations:
             mut_lists = [m.strip().split() for m in args.mutations.split("|")]
             mutations = mut_lists
-        # Parse stoichiometry: "2,2" -> [2,2]
-        stoich = [int(x) for x in args.stoichiometry.split(",")] if args.stoichiometry else [args.n_subunits]
+        # Parse stoichiometry: "2,2" -> [2,2]. When an explicit stoichiometry
+        # is given it is authoritative: n_subunits is its sum, so a default
+        # --n-subunits does not silently disagree (interface audit #36).
+        if args.stoichiometry:
+            stoich = [int(x) for x in args.stoichiometry.split(",")]
+            n_subunits = sum(stoich)
+        else:
+            stoich = [args.n_subunits]
+            n_subunits = args.n_subunits
         # Parse chain map if provided: "P69905:A,C;P68871:B,D"
         chain_map = {}
         if args.chain_map:
@@ -110,7 +134,7 @@ def cmd_run(args):
                       "(expected RESIDUE:PTM[:UNIPROT_ID])", flush=True)
 
         # Determine steps; auto-append 'antibody' if enabled and not already listed.
-        steps = args.steps.split(",") if args.steps else None
+        steps = _parse_steps(args.steps)
         if args.antibody:
             if steps is None:
                 steps = list(AnalysisConfig.default_steps()) + ["antibody"]
@@ -119,7 +143,7 @@ def cmd_run(args):
 
         config = AnalysisConfig(
             uniprot_ids=uniprot_ids,
-            n_subunits=args.n_subunits,
+            n_subunits=n_subunits,
             subunit_stoichiometry=stoich,
             chain_map=chain_map,
             mutations=mutations,
@@ -140,11 +164,36 @@ def cmd_run(args):
             ligand_sdfs=ligand_sdfs,
             ensemble_docking=args.ensemble_docking,
             ensemble_n_snapshots=args.ensemble_n_snapshots,
-            thermompnn_dir=args.thermompnn_dir,
-            thermompnn_checkpoint=args.thermompnn_checkpoint,
             steps=steps,
             work_dir=args.work_dir,
         )
+
+    # Run-control flags apply to preset/legacy configs too (interface audit
+    # #24): a preset used to discard --steps/--work-dir/--no-md/--no-ptm. For a
+    # custom run these were already consumed above.
+    preset_used = bool(
+        (args.preset and args.preset in _PRESETS)
+        or (args.fast and args.protein in _PRESETS_LEGACY))
+    if preset_used:
+        _psteps = _parse_steps(args.steps)
+        if _psteps is not None:
+            if args.antibody and "antibody" not in _psteps:
+                _psteps = _psteps + ["antibody"]
+            config.steps = _psteps
+        if args.work_dir:
+            config.work_dir = args.work_dir
+        if args.no_md:
+            config.run_md = False
+        if args.no_ptm:
+            config.run_ptm = False
+
+    # ThermoMPNN paths: only override the config (vendored) defaults when the
+    # user actually passed a path (interface audit #7) -- passing None used to
+    # silently disable ThermoMPNN and fall back to the ESM2 zero-shot scorer.
+    if getattr(args, "thermompnn_dir", None):
+        config.thermompnn_dir = args.thermompnn_dir
+    if getattr(args, "thermompnn_checkpoint", None):
+        config.thermompnn_checkpoint = args.thermompnn_checkpoint
 
     # FoldX flags apply to both preset and custom configs (presets never set
     # a FoldX binary; the CLI flags are the only way to point at one).
@@ -152,7 +201,7 @@ def cmd_run(args):
         config.foldx_binary = args.foldx_binary
     if getattr(args, "foldx_rotabase", None):
         config.foldx_rotabase = args.foldx_rotabase
-    if getattr(args, "foldx_n_runs", None):
+    if getattr(args, "foldx_n_runs", None) is not None:
         config.foldx_n_runs = args.foldx_n_runs
 
     # Mature-chain flags apply to both preset and custom configs (manual
@@ -195,10 +244,20 @@ def cmd_run(args):
         print(f"  [{flag}] {r.step:16s} {r.message}", flush=True)
     status_csv = os.path.join(config.results_dir(), "step_status.csv")
     import pandas as pd
-    pd.DataFrame([{"step": r.step, "status": r.status, "message": r.message,
+    # Column order must match the GUI writer (gui.py) and the Results-tab
+    # gr.Dataframe headers, which are positional.
+    pd.DataFrame([{"status": r.status, "step": r.step, "message": r.message,
                    "elapsed_s": r.elapsed_s, "n_outputs": len(r.outputs)}
                   for r in results]).to_csv(status_csv, index=False)
     print(f"\nStep-status table saved to {status_csv}", flush=True)
+
+    # Exit non-zero if any step failed, so callers and CI can detect it
+    # (interface audit #26).
+    if any(r.status == "failed" for r in results):
+        n_failed = sum(1 for r in results if r.status == "failed")
+        print(f"\n[!] {n_failed} step(s) failed.", flush=True)
+        return 1
+    return 0
 
 
 def build_parser():
@@ -222,7 +281,10 @@ def build_parser():
     pr.add_argument("--n-subunits", type=int, default=4, help="Number of subunits (1=monomer, 4=tetramer)")
     pr.add_argument("--stoichiometry", default=None, help="Comma-separated copy counts (e.g. '2,2')")
     pr.add_argument("--chain-map", default=None, help="Chain map: 'P69905:A,C;P68871:B,D'")
-    pr.add_argument("--max-mutations", type=int, default=10)
+    pr.add_argument("--max-mutations", type=int, default=None,
+                    help="Cap on the total number of mutations analysed "
+                         "(split across subunits). Default: no cap; the fast "
+                         "presets use 10.")
     pr.add_argument("--proteoform-mode", default="pairwise", choices=["single", "pairwise"])
     pr.add_argument("--proteoform-cap", type=int, default=100)
     pr.add_argument("--structure-source", default="boltz2", choices=["boltz2"],
@@ -286,7 +348,7 @@ def build_parser():
     pr.add_argument("--foldx-rotabase", default=None,
                     help="Path to the FoldX rotabase.txt (default: looked up "
                          "next to the FoldX binary).")
-    pr.add_argument("--foldx-n-runs", type=int, default=1,
+    pr.add_argument("--foldx-n-runs", type=int, default=None,
                     help="FoldX BuildModel numberOfRuns (replicates averaged "
                          "per mutation; default 1).")
     pr.add_argument("--ptm-pair", action="append", default=None,
@@ -327,8 +389,8 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    args.func(args)
+    return args.func(args) or 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
