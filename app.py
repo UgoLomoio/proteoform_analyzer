@@ -107,29 +107,28 @@ from proteoform_analyzer.gui import build_app  # noqa: E402
 #    step modules *after* import; it is a no-op decorator off-platform.
 # ---------------------------------------------------------------------------
 def _install_gpu_wrappers() -> None:
-    try:
-        from proteoform_analyzer.core.steps import esm2 as _esm2
+    import importlib
 
-        if hasattr(_esm2, "_embed_sequences") and not getattr(
-            _esm2._embed_sequences, "_zerogpu_wrapped", False
-        ):
-            _wrapped = spaces.GPU(duration=120)(_esm2._embed_sequences)
-            _wrapped._zerogpu_wrapped = True  # type: ignore[attr-defined]
-            _esm2._embed_sequences = _wrapped
-    except Exception:
-        pass
-
-    try:
-        from proteoform_analyzer.core.steps import ddg as _ddg
-
-        if hasattr(_ddg, "_esm2_zeroshot_ddg") and not getattr(
-            _ddg._esm2_zeroshot_ddg, "_zerogpu_wrapped", False
-        ):
-            _wrapped = spaces.GPU(duration=120)(_ddg._esm2_zeroshot_ddg)
-            _wrapped._zerogpu_wrapped = True  # type: ignore[attr-defined]
-            _ddg._esm2_zeroshot_ddg = _wrapped
-    except Exception:
-        pass
+    for mod_name, fn_name in (
+        ("proteoform_analyzer.core.steps.esm2", "_embed_sequences"),
+        ("proteoform_analyzer.core.steps.ddg", "_esm2_zeroshot_ddg"),
+    ):
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception as exc:
+            print(f"[warn] ZeroGPU: cannot import {mod_name} ({exc})", flush=True)
+            continue
+        fn = getattr(mod, fn_name, None)
+        if fn is None:
+            # A rename here silently disables GPU allocation: say so loudly.
+            print(f"[warn] ZeroGPU: {mod_name}.{fn_name} not found; that step "
+                  "will run on CPU.", flush=True)
+            continue
+        if getattr(fn, "_zerogpu_wrapped", False):
+            continue
+        wrapped = spaces.GPU(duration=120)(fn)
+        wrapped._zerogpu_wrapped = True  # type: ignore[attr-defined]
+        setattr(mod, fn_name, wrapped)
 
 
 _install_gpu_wrappers()

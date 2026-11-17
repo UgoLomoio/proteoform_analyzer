@@ -424,10 +424,12 @@ def _run_pipeline_threaded(config, log_buf, status_state):
         flag = {"ok": "[+]", "skipped": "[~]", "failed": "[!]"}.get(status, "[?]")
         log_buf.append(f"{flag} {step}: {message}")
 
-    # Remove old results dir if it exists, then create a fresh one for this run.
-    if os.path.exists(config.results_dir()):
-        import shutil
-        shutil.rmtree(config.results_dir())
+    # Give every run its own results directory: the GUI is multi-session (the
+    # queue serves concurrent users) and results_dir() is identical for anyone
+    # analysing the same protein, so reusing/deleting it corrupts other runs
+    # and silently destroys earlier output (interface audit #17).
+    config.name = f"{config.name}_{time.strftime('%Y%m%d-%H%M%S')}_{os.getpid():d}"
+    os.makedirs(config.results_dir(), exist_ok=True)
 
     config.progress_callback = _emit
     try:
@@ -711,8 +713,10 @@ def _3dmol_html(pdb_text, style_script, width=500, height=400):
     if not pdb_text:
         return "<p>No PDB data.</p>"
 
+    truncated = 0
     lines = pdb_text.split("\n")
     if len(lines) > 8000:
+        truncated = len(lines) - 8000
         pdb_text = "\n".join(lines[:8000]) + "\nEND"
     b64 = base64.b64encode(pdb_text.encode()).decode()
 
@@ -750,7 +754,13 @@ def _3dmol_html(pdb_text, style_script, width=500, height=400):
     """
 
     escaped = html.escape(inner_doc, quote=True)
-    return f'<iframe srcdoc="{escaped}" width="{width}" height="{height}" style="border:1px solid #ccc; border-radius:6px;" sandbox="allow-scripts allow-same-origin"></iframe>'
+    frame = (f'<iframe srcdoc="{escaped}" width="{width}" height="{height}" '
+             f'style="border:1px solid #ccc; border-radius:6px;" '
+             f'sandbox="allow-scripts allow-same-origin"></iframe>')
+    if truncated:
+        frame += (f'<div style="color:#a15c00;font-size:0.85em;">&#9888; preview '
+                  f'truncated: {truncated} further PDB lines are not displayed.</div>')
+    return frame
 
 
 _STD_AA = {
@@ -1476,11 +1486,19 @@ def _md_series_from_selection(traj_rels, results_dir, kind):
             import mdtraj
             traj = mdtraj.load(full)
             if kind == "rmsf":
-                y = mdtraj.rmsf(traj, traj, frame=0) * 10.0
-                x = np.arange(1, len(y) + 1)
+                # mdtraj.rmsf is PER ATOM: average onto residues so the x axis
+                # really is a residue index (what the plot claims to show).
+                per_atom = mdtraj.rmsf(traj, traj, frame=0) * 10.0
+                res_of = np.array([a.residue.index for a in traj.topology.atoms])
+                res_ids = np.unique(res_of)
+                y = np.array([per_atom[res_of == r].mean() for r in res_ids])
+                x = np.array([traj.topology.residue(int(r)).resSeq
+                              for r in res_ids])
             else:
                 y = mdtraj.rmsd(traj, traj, 0) * 10.0
-                x = np.arange(len(y)) * 0.1
+                # Frame spacing is unknown for a bare trajectory.pdb: plot the
+                # frame index rather than a fabricated picosecond axis.
+                x = np.arange(len(y))
             series.append({"label": label, "x": x, "y": y})
         except Exception as e:
             log.warning("Failed to load trajectory %s: %s", traj_rel, e)
