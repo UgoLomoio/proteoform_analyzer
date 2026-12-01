@@ -53,6 +53,112 @@ def three_to_one(resname: str, default: str = "X") -> str:
 
 
 # ---------------------------------------------------------------------------
+# Modified amino acids (PTM-Psi output, MSE, ...)
+# ---------------------------------------------------------------------------
+# PTM-Psi writes a modified residue as an ATOM record under the non-standard
+# name "PTM". Steps that kept only the 20 standard names silently deleted that
+# residue, so the "PTM proteoform" they analysed was a one-residue-per-chain
+# deletion mutant. A residue is part of the polypeptide when it carries the
+# backbone triplet N, CA, C, whatever its name or record type; waters, ions,
+# heme and ligands have no such triplet.
+
+STANDARD_AA3 = frozenset(
+    "ALA ARG ASN ASP CYS GLN GLU GLY HIS ILE LEU LYS MET PHE PRO SER THR TRP "
+    "TYR VAL".split())
+_BACKBONE = frozenset(("N", "CA", "C"))
+
+
+def _residue_records(pdb_path: str):
+    """Yield ``(key, resname, atom_names)`` per residue, in file order.
+
+    ``key`` is ``(chain, resseq, icode)``. Text parsing only (no Biopython),
+    so it is usable from steps that must not import it.
+    """
+    order: list = []
+    seen: dict = {}
+    with open(pdb_path) as fh:
+        for line in fh:
+            if not line.startswith(("ATOM", "HETATM")):
+                continue
+            try:
+                key = (line[21], int(line[22:26]), line[26].strip())
+            except ValueError:
+                continue
+            name = line[17:20].strip()
+            rec = seen.get((key, name))
+            if rec is None:
+                rec = (key, name, set())
+                seen[(key, name)] = rec
+                order.append(rec)
+            rec[2].add(line[12:16].strip())
+    return order
+
+
+def modified_residues(pdb_path: str) -> list:
+    """Polypeptide residues whose name is not one of the 20 standard ones.
+
+    Returns ``[(chain, resseq, icode, resname), ...]`` in file order.
+    """
+    out = []
+    for (chain, resseq, icode), name, atoms in _residue_records(pdb_path):
+        if name not in STANDARD_AA3 and _BACKBONE <= atoms:
+            out.append((chain, resseq, icode, name))
+    return out
+
+
+def protein_residue_select():
+    """Bio.PDB ``Select`` keeping standard residues and modified amino acids.
+
+    Drops waters, ions, heme and other ligands, but not a modified residue
+    that belongs to the chain.
+    """
+    from Bio.PDB import Select
+    from Bio.PDB.Polypeptide import is_aa
+
+    class _ProteinSelect(Select):
+        def accept_residue(self, residue):
+            if is_aa(residue, standard=True):
+                return True
+            return all(a in residue for a in _BACKBONE)
+
+    return _ProteinSelect()
+
+
+def relabel_modified_residues(src: str, dst: str, reference: str | None = None,
+                              placeholder: str = "ALA") -> list:
+    """Write ``src`` to ``dst`` with modified residues renamed to a standard name.
+
+    For tools that only recognise the 20 standard names and use nothing but
+    the C-alpha position (the contact network). The parent residue name is
+    read from ``reference`` (the wild-type structure, same chain and number)
+    so node labels line up with the wild type; where it is unavailable the
+    ``placeholder`` is used. Returns the relabelled residues as
+    ``[(chain, resseq, icode, old_name, new_name), ...]``.
+    """
+    mods = {(c, n, i): old for c, n, i, old in modified_residues(src)}
+    parent = {}
+    if reference and mods:
+        for key, name, _atoms in _residue_records(reference):
+            if name in STANDARD_AA3:
+                parent[key] = name
+    changed = []
+    with open(src) as fin, open(dst, "w") as fout:
+        for line in fin:
+            if line.startswith(("ATOM", "HETATM")):
+                try:
+                    key = (line[21], int(line[22:26]), line[26].strip())
+                except ValueError:
+                    key = None
+                if key in mods and line[17:20].strip() == mods[key]:
+                    new = parent.get(key, placeholder)
+                    line = line[:17] + new.rjust(3) + line[20:]
+                    if not any(k[:3] == key for k in changed):
+                        changed.append((*key, mods[key], new))
+            fout.write(line)
+    return changed
+
+
+# ---------------------------------------------------------------------------
 # Reference PDB fetch (internal; not a user-facing structure source)
 # ---------------------------------------------------------------------------
 

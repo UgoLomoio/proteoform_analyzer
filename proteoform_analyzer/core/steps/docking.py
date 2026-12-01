@@ -123,21 +123,19 @@ def _pdb_to_pdbqt(pdb_path: str, pdbqt_path: str) -> bool:
     Strips non-protein HETATMs (heme, waters) first, then converts via obabel
     (robust) with a meeko fallback.
     """
-    # First strip HETATMs to a clean protein-only PDB
-    from Bio.PDB import PDBParser, PDBIO, Select
+    # First strip HETATMs to a clean protein-only PDB. Modified amino acids
+    # (e.g. the PTM-Psi residue) are part of the chain and are kept: dropping
+    # them would dock against a deletion mutant, not the modified proteoform.
+    from Bio.PDB import PDBParser, PDBIO
+    from ._pdb_utils import protein_residue_select
     try:
         parser = PDBParser(QUIET=True)
         struct = parser.get_structure("r", pdb_path)
 
-        class ProteinOnly(Select):
-            def accept_residue(self, residue):
-                from Bio.PDB.Polypeptide import is_aa
-                return is_aa(residue, standard=True)
-
         clean_pdb = pdbqt_path + ".clean.pdb"
         io = PDBIO()
         io.set_structure(struct)
-        io.save(clean_pdb, ProteinOnly())
+        io.save(clean_pdb, protein_residue_select())
     except Exception as e:
         log.warning("protein-only filter failed: %s", e)
         clean_pdb = pdb_path

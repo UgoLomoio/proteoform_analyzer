@@ -12,7 +12,7 @@ collected nothing and exited 5 — finding #31).
 
 | | before any fix | after fixes |
 |---|---|---|
-| `pytest -q` | **43 failed, 103 passed, 1 skipped** | **146 passed, 1 xfailed** |
+| `pytest -q` | **43 failed, 103 passed, 1 skipped** | **155 passed, 1 xfailed** (146 from the audit fixes + 9 for C7) |
 
 The single `xfail` is finding #32 (below), deliberately deferred.
 Run from the repo root in an environment with the import-level dependencies
@@ -46,6 +46,7 @@ extensions made during verification. Status: **all fixed** unless noted.
 | C5 | CRITICAL | `chain_map` disagreed with folded chain order for every hetero-oligomer | yes | `test_heteromer_chains.py` |
 | C6 | CRITICAL | ThermoMPNN never scored the 2nd heteromer subunit; accepted mutations from the wrong one | yes | `test_heteromer_chains.py` |
 | N1 | CRITICAL | (new, exposed once C3 fixed) each mutant's ESM2 distance must use ITS OWN subunit's WT | yes | `test_sequence_distance_uses_own_subunit_wt` |
+| C7 | CRITICAL | The PTM-Psi modified residue (written as an ATOM residue named `PTM`) was deleted by the MD cleaner, the docking receptor cleaner and the contact-network reader, so every PTM proteoform was analysed as a one-residue-per-chain deletion mutant (504 network nodes vs 508 for wild-type TTR) | yes | `tests/test_modified_residues.py` |
 | H1 | HIGH | Vina docking ignored the pocket step and every `binding_site_*` setting | yes | patch |
 | H2 | HIGH | Vina ran without a fixed seed → non-reproducible ranking | yes | patch |
 | H3/H4 | HIGH | MD built a clashing OXT, barely minimised, never equilibrated, reported all-atom RMSD as Cα | yes | patch |
@@ -137,6 +138,20 @@ PyMOL session) rather than raising at import.
   broad GUI change that needs visual verification in a running app, so it is
   deferred rather than shipped unverified. Its test is marked `xfail(strict)`.
 
+- **C7 follow-ups.** (a) MD now *skips* any structure that contains a modified
+  amino acid, with the reason written to `md_summary.csv` (`skipped`), because
+  the standard force field has no template for it; simulating PTM proteoforms
+  needs phosphorylated-residue parameters (e.g. phosaa14SB) and is not
+  implemented. This guard has only been unit-tested without OpenMM
+  (`test_md_skips_modified_residue_without_openmm`); the OpenMM path itself was
+  not run. (b) `docking._receptor_sequences_for_docking` falls back to extracting a chain
+  sequence with a standard-residue filter, so on that last-resort branch (no
+  UniProt sequence configured) a modified residue is still omitted. (c)
+  `pcn._compute_pcn_graph` has an unreachable cache branch that calls
+  `pcn_miner.read_adj_matrix`, which does not exist in the vendored module; the
+  branch never runs because the vendored writer saves under `<path>Adj/`.
+  Left untouched.
+
 ---
 
 ## NUMBERS AT RISK — manuscript values that defects could have changed
@@ -165,8 +180,21 @@ regenerated before resubmission.
   the other not at all; check `ddg_summary.csv` for duplicated HBA / missing HBB
   rows. The TTR homotetramer ΔΔG values are **not** affected (single subunit
   type, chain A correct).
-- **Contact-network community counts** (11–13 Louvain): counts themselves were
-  correct; the risk is a raised structure dropping to `network=0` via C4.
+- **Contact-network community counts, variant panels** (11–13 Louvain): counts
+  themselves were correct; the risk is a raised structure dropping to
+  `network=0` via C4.
+- **Contact-network community counts and the `network` component, PTM panel**
+  (C7): the published networks were built on 504 nodes (modified residue
+  deleted) against 508 for the wild type, so the `network` values (0–1.0) did
+  not measure a PTM effect. Rebuilt with the modified residue kept, all seven
+  PTM networks of the Zenodo 22707618 TTR panel have 508 nodes and 2,144 edges
+  with **0 edges different from the wild type**, because PTM-Psi leaves every
+  C-alpha at exactly the wild-type position (max displacement 0.0000 Å, 508
+  C-alpha, all seven proteoforms). For PTM proteoforms the C-alpha based
+  components (`structural`, `network`) and the sequence component are
+  therefore identical to the wild type by construction, and the published PTM
+  ranking (Fig 4a, pTHR23 0.585) has no basis. The MD, docking and network
+  values of the published PTM panel describe deletion mutants.
 - **Antibody "2 complexes passing the filter"**: M8 — no filter was applied; the
   "2" is the number of designs written. Hotspots came from a Parker
   hydrophilicity heuristic, not an AI B-cell predictor as documented.

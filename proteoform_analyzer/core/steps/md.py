@@ -67,8 +67,33 @@ def _add_terminal_oxt(pdb_path):
     io.save(pdb_path)
 
 
+def _modified_residue_skip(name, pdb_path):
+    """Return a skip result when ``pdb_path`` has a modified amino acid, else None.
+
+    A modified residue (e.g. the PTM-Psi residue) has no template in the
+    standard force field. The old protein-only filter silently deleted it, so
+    the trajectory belonged to a deletion mutant, not the proteoform. Skip with
+    a stated reason instead: a missing RMSD is excluded from the impact score,
+    an RMSD for the wrong molecule is not.
+    """
+    from ._pdb_utils import modified_residues
+    mods = modified_residues(pdb_path)
+    if not mods:
+        return None
+    sites = ", ".join(f"{r}{n}{c}" for c, n, _i, r in mods[:6])
+    more = f" (+{len(mods) - 6} more)" if len(mods) > 6 else ""
+    reason = (f"modified residue(s) {sites}{more} have no force-field "
+              f"template; not simulated")
+    log.warning("%s: %s", name, reason)
+    return {"rmsd_final": None, "skipped": reason}
+
+
 def _run_openmm_single(name, pdb_path, md_cfg, md_dir):
     """Run a short OpenMM simulation on one structure. Returns dict of outputs."""
+    skip = _modified_residue_skip(name, pdb_path)
+    if skip is not None:
+        return skip
+
     import openmm
     from openmm import app
     import mdtraj
@@ -80,19 +105,16 @@ def _run_openmm_single(name, pdb_path, md_cfg, md_dir):
 
     # Load PDB and strip non-protein HETATMs (e.g. heme, waters, ions) that
     # the standard forcefield cannot template.  Keep only amino-acid residues.
-    from Bio.PDB import PDBParser, PDBIO, Select
+    from Bio.PDB import PDBParser, PDBIO
+    from ._pdb_utils import protein_residue_select
+
     parser = PDBParser(QUIET=True)
     struct = parser.get_structure("p", pdb_path)
-
-    class ProteinOnly(Select):
-        def accept_residue(self, residue):
-            from Bio.PDB.Polypeptide import is_aa
-            return is_aa(residue, standard=True)
 
     clean_pdb = os.path.join(out_dir, "clean.pdb")
     io = PDBIO()
     io.set_structure(struct)
-    io.save(clean_pdb, ProteinOnly())
+    io.save(clean_pdb, protein_residue_select())
 
     # Add terminal OXT atoms to C-terminal residues (needed by OpenMM forcefield)
     _add_terminal_oxt(clean_pdb)
