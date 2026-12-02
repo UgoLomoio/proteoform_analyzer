@@ -62,10 +62,16 @@ if command -v rsync >/dev/null 2>&1; then
     rsync -a \
         --exclude='.git' --exclude='__pycache__' --exclude='*.pyc' \
         --exclude='*.pyo' --exclude='.venv' --exclude='**/.venv' \
+        --exclude='/submission' --exclude='/.ipatch*' --exclude='*.orig' \
+        --exclude='*.rej' --exclude='/pytest_results.log' \
+        --exclude='.pytest_cache' --exclude='.ruff_cache' \
         "$ROOT"/ "$STAGING"/
 else
     # cp the whole tree (including dotfiles) then prune VCS/caches IN STAGING.
     cp -a "$ROOT"/. "$STAGING"/
+    # Never publish the manuscript sources or local patch leftovers in the Space.
+    rm -rf "$STAGING/submission" "$STAGING"/.ipatch* "$STAGING/pytest_results.log"
+    find "$STAGING" -type f \( -name "*.orig" -o -name "*.rej" \) -delete 2>/dev/null || true
     find "$STAGING" -type d -name ".git" -prune -exec rm -rf {} + 2>/dev/null || true
     find "$STAGING" -type d -name "__pycache__" -prune -exec rm -rf {} + 2>/dev/null || true
     find "$STAGING" -type d -name ".venv" -prune -exec rm -rf {} + 2>/dev/null || true
