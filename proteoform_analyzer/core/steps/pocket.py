@@ -109,14 +109,26 @@ def _p2rank_predict(pdb_path, out_dir):
     try:
         cmd = [prank_bin, "predict", "-f", pdb_path, "-o", out_dir,
                "-threads", "4", "-log_to_console", "0"]
-        subprocess.run(cmd, capture_output=True, timeout=120, cwd=prank_dir)
-        # Parse pocket_predictions.csv
+        proc = subprocess.run(cmd, capture_output=True, timeout=120,
+                              cwd=prank_dir)
+        if proc.returncode != 0:
+            # Without this check a failed P2Rank run falls through to the
+            # directory scan below and can pick up a CSV left by an earlier run.
+            log.warning("P2Rank exited with code %s for %s: %s",
+                        proc.returncode, os.path.basename(pdb_path),
+                        (proc.stderr or b"")[-300:])
+            return None
+        # Parse pocket_predictions.csv (first match in a deterministic order:
+        # the inner `break` alone left the outer walk running, so the LAST
+        # matching directory won)
         csv_path = None
         for root, _, files in os.walk(out_dir):
-            for f in files:
+            for f in sorted(files):
                 if f.endswith("_predictions.csv") or f == "pocket_predictions.csv":
                     csv_path = os.path.join(root, f)
                     break
+            if csv_path:
+                break
         if not csv_path or not os.path.exists(csv_path):
             return None
         df = pd.read_csv(csv_path)
@@ -243,13 +255,32 @@ def _user_binding_site(config, target_struct):
         return {"center": tuple(c), "box_size": config.binding_site_box_size,
                 "method": "user"}
     if config.binding_site_residues:
-        from Bio.PDB import PDBParser
+        # Residue ids are matched against the structure's author numbering,
+        # while mutations and PTM sites everywhere else in the pipeline are
+        # UniProt (precursor) numbered and are explicitly remapped. Accept both
+        # conventions here, and say so when nothing matched instead of
+        # returning None and silently dropping to the next tier.
+        wanted = {str(r).strip() for r in config.binding_site_residues}
+        offsets = {0}
+        try:
+            from .sequence import resolve_mature_regions
+            for _reg in (resolve_mature_regions(config) or {}).values():
+                if _reg:
+                    offsets.add(int(_reg[0]) - 1)
+        except Exception:
+            pass
         coords = []
         for chain in target_struct:
             for res in chain:
-                res_id = f"{chain.id}:{res.id[1]}"
-                if res_id in config.binding_site_residues and "CA" in res:
+                if "CA" not in res:
+                    continue
+                if any(f"{chain.id}:{res.id[1] + off}" in wanted
+                       for off in offsets):
                     coords.append(res["CA"].get_coord())
+        if not coords:
+            log.warning("None of config.binding_site_residues (%s) matched the "
+                        "structure in author or UniProt numbering",
+                        sorted(wanted)[:6])
         if coords:
             center = np.array(coords).mean(axis=0)
             return {"center": tuple(center), "box_size": config.binding_site_box_size,
@@ -448,9 +479,17 @@ def _predict_pocket(pdb_path, config, ligand_name=None):
 
     # Tier 2: P2Rank (needs Java; silently returns None if unavailable)
     if method in ("auto", "p2rank"):
-        p2rank_out = os.path.join("/tmp/p2rank_out", os.path.basename(pdb_path))
-        os.makedirs(p2rank_out, exist_ok=True)
-        result = _p2rank_predict(pdb_path, p2rank_out)
+        # A fixed /tmp path keyed only on the PDB basename is shared by every
+        # run on the host (and by every user of a multi-tenant deployment),
+        # and is never cleaned: a stale *_predictions.csv from a previous run
+        # of the same structure name is parsed as this run's pocket. Use a
+        # private directory and remove it afterwards.
+        import tempfile as _tempfile
+        p2rank_out = _tempfile.mkdtemp(prefix="p2rank_")
+        try:
+            result = _p2rank_predict(pdb_path, p2rank_out)
+        finally:
+            shutil.rmtree(p2rank_out, ignore_errors=True)
         if result:
             return result
 
@@ -557,7 +596,22 @@ def run_pocket(config, paths: dict) -> StepResult:
         for r in results:
             if r["structure"] == wt_name:
                 continue
-            vol_change = r["volume"] - wt_row["volume"]
+            # Volumes are only comparable when both came from the SAME
+            # detector: fpocket reports a real Angstrom^3 volume, while the
+            # alpha-sphere fallback reports (n_spheres * 4.0), a count-based
+            # pseudo-volume. _volume_near_center picks whichever tier succeeds
+            # per structure, so subtracting across tiers produced a
+            # meaningless "volume change".
+            same_method = (str(r.get("volume_method", ""))
+                           == str(wt_row.get("volume_method", "")))
+            if not same_method:
+                log.warning("Pocket volume for %s came from '%s' but the WT "
+                            "volume from '%s'; volume_change is not defined "
+                            "across detectors", r["structure"],
+                            r.get("volume_method", ""),
+                            wt_row.get("volume_method", ""))
+            vol_change = (r["volume"] - wt_row["volume"]
+                          if same_method else float("nan"))
             center_disp = np.sqrt(
                 (r["center_x"] - wt_row["center_x"])**2 +
                 (r["center_y"] - wt_row["center_y"])**2 +
@@ -572,6 +626,8 @@ def run_pocket(config, paths: dict) -> StepResult:
                 "center_displacement_A": float(center_disp),
                 "wt_volume": float(wt_row["volume"]),
                 "mut_volume": float(r["volume"]),
+                "wt_volume_method": wt_row.get("volume_method", ""),
+                "mut_volume_method": r.get("volume_method", ""),
             })
         drift_df = pd.DataFrame(drift_rows)
         drift_csv = os.path.join(out_dir, "pocket_drift.csv")

@@ -240,7 +240,14 @@ def _build_config(
             mutations.append([m.strip() for m in block.split() if m.strip()])
     stoich = [int(x.strip()) for x in stoichiometry.split(",") if x.strip()] if stoichiometry.strip() else [int(n_subunits)]
     ptm_pair_list = _parse_ptm_pairs(ptm_pairs)
-    steps = [s.strip() for s in selected_steps] if selected_steps else list(STEP_REGISTRY.keys())
+    # run_analysis() executes config.steps in LIST order, so the checkbox order
+    # must not decide the pipeline order: emit the selected steps in canonical
+    # dependency order (proteoform before the steps that enumerate proteoform
+    # structures, pocket before docking).
+    _selected = ({s.strip() for s in selected_steps} if selected_steps
+                 else set(STEP_REGISTRY))
+    steps = [s for s in AnalysisConfig.default_steps() if s in _selected]
+    steps += [s for s in STEP_REGISTRY if s in _selected and s not in steps]
 
     # Antibody (RFAntibody) — opt-in; add the 'antibody' step when enabled.
     hotspots = [h.strip() for h in (antibody_hotspots or "").split(",") if h.strip()]
@@ -261,16 +268,25 @@ def _build_config(
         prefer_local=bool(boltz_prefer_local),
         allow_graft_fallback=bool(boltz_allow_graft),
     )
-    if max_mutations is None:
+    # max_mutations sentinel handling (interface audit #6, #16):
+    #   None or negative (-1 from the GUI slider) -> NO cap, analyse all
+    #   0                                         -> wild type only
+    #   N > 0                                     -> cap the TOTAL number of
+    #       mutations across subunits, but never drop a whole subunit slot by
+    #       slicing the outer list (mutations[:N] used to delete subunit 2).
+    if max_mutations is None or int(max_mutations) < 0:
+        max_mutations = None
+    elif int(max_mutations) == 0:
         max_mutations = 0
         mutations = []
     else:
-        if max_mutations > 0:
-            max_mutations = int(max_mutations)
-            mutations = mutations[:max_mutations]
-        else: #<= 0
-            max_mutations = 0
-            mutations = []
+        max_mutations = int(max_mutations)
+        flat = [(bi, m) for bi, block in enumerate(mutations) for m in block]
+        kept = flat[:max_mutations]
+        regrouped = [[] for _ in mutations]
+        for bi, m in kept:
+            regrouped[bi].append(m)
+        mutations = regrouped
 
     config = AnalysisConfig(
         uniprot_ids=ids,
@@ -408,10 +424,12 @@ def _run_pipeline_threaded(config, log_buf, status_state):
         flag = {"ok": "[+]", "skipped": "[~]", "failed": "[!]"}.get(status, "[?]")
         log_buf.append(f"{flag} {step}: {message}")
 
-    # Remove old results dir if it exists, then create a fresh one for this run.
-    if os.path.exists(config.results_dir()):
-        import shutil
-        shutil.rmtree(config.results_dir())
+    # Give every run its own results directory: the GUI is multi-session (the
+    # queue serves concurrent users) and results_dir() is identical for anyone
+    # analysing the same protein, so reusing/deleting it corrupts other runs
+    # and silently destroys earlier output (interface audit #17).
+    config.name = f"{config.name}_{time.strftime('%Y%m%d-%H%M%S')}_{os.getpid():d}"
+    os.makedirs(config.results_dir(), exist_ok=True)
 
     config.progress_callback = _emit
     try:
@@ -525,13 +543,21 @@ def run_from_gui(
 def _find_csv(results_dir, *patterns):
     if not results_dir or not os.path.isdir(results_dir):
         return None
-    for root, _, fnames in os.walk(results_dir):
-        for f in fnames:
-            if f.endswith(".csv"):
-                for pat in patterns:
-                    if pat in f:
-                        return os.path.join(root, f)
-    return None
+    # Deterministic: shallowest directory first, then sorted basenames, then
+    # pattern order -- os.walk's own order is filesystem-dependent and made the
+    # Results tab show a different CSV from run to run.
+    hits = []
+    for root, dirs, fnames in os.walk(results_dir):
+        dirs.sort()
+        for f in sorted(fnames):
+            if not f.endswith(".csv"):
+                continue
+            for i, pat in enumerate(patterns):
+                if pat in f:
+                    rel = os.path.relpath(os.path.join(root, f), results_dir)
+                    hits.append((i, rel.count(os.sep), len(f), rel))
+                    break
+    return os.path.join(results_dir, min(hits)[3]) if hits else None
 
 
 def _find_files(results_dir, ext):
@@ -687,8 +713,10 @@ def _3dmol_html(pdb_text, style_script, width=500, height=400):
     if not pdb_text:
         return "<p>No PDB data.</p>"
 
+    truncated = 0
     lines = pdb_text.split("\n")
     if len(lines) > 8000:
+        truncated = len(lines) - 8000
         pdb_text = "\n".join(lines[:8000]) + "\nEND"
     b64 = base64.b64encode(pdb_text.encode()).decode()
 
@@ -726,7 +754,13 @@ def _3dmol_html(pdb_text, style_script, width=500, height=400):
     """
 
     escaped = html.escape(inner_doc, quote=True)
-    return f'<iframe srcdoc="{escaped}" width="{width}" height="{height}" style="border:1px solid #ccc; border-radius:6px;" sandbox="allow-scripts allow-same-origin"></iframe>'
+    frame = (f'<iframe srcdoc="{escaped}" width="{width}" height="{height}" '
+             f'style="border:1px solid #ccc; border-radius:6px;" '
+             f'sandbox="allow-scripts allow-same-origin"></iframe>')
+    if truncated:
+        frame += (f'<div style="color:#a15c00;font-size:0.85em;">&#9888; preview '
+                  f'truncated: {truncated} further PDB lines are not displayed.</div>')
+    return frame
 
 
 _STD_AA = {
@@ -970,19 +1004,23 @@ def _find_community_file(pcn_dir, algo, structure):
     """Find the community labels file for a given algorithm and structure."""
     # Pattern: Communities/{algo}{algo}/Communities/{structure}_Communities_{algo}_ncoms{N}.txt
     base = os.path.join(pcn_dir, "Communities", f"{algo}{algo}", "Communities")
-    if not os.path.isdir(base):
-        # Fallback: search
+    prefix = f"{structure}_Communities_{algo}_ncoms"
+    if os.path.isdir(base):
+        cands = [os.path.join(base, f) for f in os.listdir(base)
+                 if f.startswith(prefix)]
+    else:
+        cands = []
+    if not cands:
+        # Always fall back to a recursive search: the canonical directory can
+        # exist while this structure's file lives in a sibling subtree.
         for root, _, fnames in os.walk(os.path.join(pcn_dir, "Communities")):
-            for f in fnames:
-                if f.startswith(f"{structure}_Communities_{algo}_ncoms"):
-                    return os.path.join(root, f)
+            cands += [os.path.join(root, f) for f in fnames
+                      if f.startswith(prefix)]
+    if not cands:
         return None
-    # There may be multiple files (different ncoms from re-runs); pick the first
-    candidates = [f for f in os.listdir(base)
-                  if f.startswith(f"{structure}_Communities_{algo}_ncoms")]
-    if candidates:
-        return os.path.join(base, sorted(candidates)[0])
-    return None
+    # Several files => different ncoms from re-runs: take the most recent, not
+    # the lexicographically first (which puts ncoms10 before ncoms2).
+    return max(cands, key=os.path.getmtime)
 
 
 def _find_wt_structure(structures):
@@ -997,7 +1035,10 @@ def _find_wt_structure(structures):
     for name in structures:
         if re.match(r"^[0-9][a-z0-9]{3}$", name.lower()):
             return name
-    return structures[0] if structures else None
+    # No WT reference found. Returning structures[0] (a mutant) silently turned
+    # every "Δ vs WT" view into mutant-minus-mutant (interface audit #3); return
+    # None so callers guard the missing reference instead.
+    return None
 
 
 def _diverging_color(value):
@@ -1445,11 +1486,19 @@ def _md_series_from_selection(traj_rels, results_dir, kind):
             import mdtraj
             traj = mdtraj.load(full)
             if kind == "rmsf":
-                y = mdtraj.rmsf(traj, traj, frame=0) * 10.0
-                x = np.arange(1, len(y) + 1)
+                # mdtraj.rmsf is PER ATOM: average onto residues so the x axis
+                # really is a residue index (what the plot claims to show).
+                per_atom = mdtraj.rmsf(traj, traj, frame=0) * 10.0
+                res_of = np.array([a.residue.index for a in traj.topology.atoms])
+                res_ids = np.unique(res_of)
+                y = np.array([per_atom[res_of == r].mean() for r in res_ids])
+                x = np.array([traj.topology.residue(int(r)).resSeq
+                              for r in res_ids])
             else:
                 y = mdtraj.rmsd(traj, traj, 0) * 10.0
-                x = np.arange(len(y)) * 0.1
+                # Frame spacing is unknown for a bare trajectory.pdb: plot the
+                # frame index rather than a fabricated picosecond axis.
+                x = np.arange(len(y))
             series.append({"label": label, "x": x, "y": y})
         except Exception as e:
             log.warning("Failed to load trajectory %s: %s", traj_rel, e)
@@ -1690,8 +1739,9 @@ def _build_result_plots(rd):
                 populated.add("dock_scatter")
 
     # ---- Pocket volume bars ----
+    # NB: no generic "pocket" fallback — it matches pocket_drift.csv.
     pocket_df = _read_csv_df(_find_exact_csv(rd, "pocket_predictions.csv")
-                             or _find_csv(rd, "pocket_pred") or _find_csv(rd, "pocket"))
+                             or _find_csv(rd, "pocket_pred"))
     if pocket_df is not None:
         # Drop structures with no real pocket (detector failed / volume 0).
         pocket_df, _pn_dropped, _p_all_zero = _drop_zero_pocket_rows(pocket_df)
@@ -1877,6 +1927,14 @@ def refresh_all_results(state):
     pocket_df_raw = _read_csv_df(pocket_path) if pocket_path else None
     pocket_df_filt, _, _ = _drop_zero_pocket_rows(pocket_df_raw)
     if pocket_df_filt is not None and len(pocket_df_filt):
+        # Select the columns the pocket gr.Dataframe declares, in that order.
+        # The widget is positional and has no explicit headers, so an extra
+        # source column (box_size, between center_z and volume) used to shift
+        # the docking box size under the "volume" header (interface audit #2).
+        _POCKET_COLS = ["structure", "method", "center_x", "center_y",
+                        "center_z", "volume", "score"]
+        _cols = [c for c in _POCKET_COLS if c in pocket_df_filt.columns]
+        pocket_df_filt = pocket_df_filt[_cols]
         # Show volume/score at higher precision (small pockets can be < 1 A^3).
         pocket_data = _df_to_table_fmt(
             pocket_df_filt, {"volume": 3, "volume_A3": 3, "score": 4,
@@ -1889,6 +1947,14 @@ def refresh_all_results(state):
     drift_df_raw = _read_csv_df(drift_path) if drift_path else None
     drift_df_filt, _, _ = _drop_zero_drift_rows(drift_df_raw)
     if drift_df_filt is not None and len(drift_df_filt):
+        # Select the columns the drift gr.Dataframe declares, in order, so an
+        # extra source column (e.g. residue_jaccard) does not shift wt_volume
+        # under the wrong header (interface audit #18).
+        _DRIFT_COLS = ["proteoform", "volume_change", "center_displacement_A",
+                       "wt_volume", "mut_volume"]
+        _cols = [c for c in _DRIFT_COLS if c in drift_df_filt.columns]
+        if _cols:
+            drift_df_filt = drift_df_filt[_cols]
         # Drift volume/displacement were previously rounded to 2 dp at the
         # source (erasing small real changes); now full precision on disk and
         # shown at 4 dp so sub-0.01 changes are visible instead of "0.00".
@@ -1910,9 +1976,12 @@ def refresh_all_results(state):
     if rd:
         # Mutants from pdbs/tetramer or pdbs/monomer (exclude WT and reference PDB)
         for subdir in ("tetramer", "monomer"):
-            pd = os.path.join(rd, "pdbs", subdir)
-            if os.path.isdir(pd):
-                for f in sorted(os.listdir(pd)):
+            # NB: not `pd` -- that shadowed the module-level pandas alias for
+            # the whole function and made the cleaved-region warning raise
+            # UnboundLocalError (silently swallowed) (interface audit #4).
+            pdb_subdir = os.path.join(rd, "pdbs", subdir)
+            if os.path.isdir(pdb_subdir):
+                for f in sorted(os.listdir(pdb_subdir)):
                     if not f.endswith(".pdb"):
                         continue
                     name = f.replace(".pdb", "")

@@ -1,0 +1,30 @@
+# ============================================================================
+# Proteoform Analyzer -- Docker `gpu` target (CUDA 12.8)
+# ----------------------------------------------------------------------------
+#   pip install -r docker/requirements-gpu.txt -c docker/constraints-gpu.txt
+#
+# ONE CUDA version for the whole image -- change all four together:
+#   * Dockerfile  ARG GPU_BASE_IMAGE=nvidia/cuda:12.8.1-base-ubuntu22.04
+#   * torch channel        https://download.pytorch.org/whl/cu128
+#   * torch-scatter index  https://data.pyg.org/whl/torch-2.8.0+cu128.html
+#   * local version labels +cu128 / +pt28cu128 below
+# Host requirement: NVIDIA driver >= 570 (CUDA 12.8) + NVIDIA Container Toolkit.
+#
+# The CUDA user-space libraries come from the nvidia-* wheels that torch pulls
+# in, not from the base image. The RFAntibody back-end does NOT use this file:
+# it runs in its own Python 3.10 venv created by `uv sync --frozen` from the
+# vendored uv.lock (torch 2.3.1+cu118, dgl 2.4.0+cu118, e3nn 0.5.9).
+# ============================================================================
+--extra-index-url https://download.pytorch.org/whl/cu128
+--find-links https://data.pyg.org/whl/torch-2.8.0+cu128.html
+--only-binary torch-scatter
+
+-r requirements-app.txt
+
+torch==2.8.0+cu128
+torch-scatter==2.1.2+pt28cu128
+# OpenMM CUDA platform plugin (same version as OpenMM in requirements-app.txt).
+# It depends on an UNPINNED nvidia-cuda-nvcc-cu12, which pip would otherwise
+# take from CUDA 12.9; hold it on the image's CUDA 12.8 line.
+OpenMM-CUDA-12==8.6.1
+nvidia-cuda-nvcc-cu12==12.8.93

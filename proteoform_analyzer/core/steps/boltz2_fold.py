@@ -94,23 +94,39 @@ def _build_yaml_spec(config, mutated_idx: int, mut: str) -> dict:
         # fold the WT mature sequence rather than a wrong position.
         mut_mature = "WT"
 
-    # One chain entry per copy, assigning sequential chain ids.
+    # One chain entry per copy. Chain ids come from config.chain_map when it is
+    # set, so the folded assembly carries the SAME subunit->chain assignment
+    # that every downstream step reads out of chain_map (proteoform and PTM
+    # grafting, ddG chain selection, antibody target chain, pocket residue
+    # selection). Handing out sequential letters instead folds e.g. hemoglobin
+    # as A,B = HBA and C,D = HBB while chain_map declares A,C = HBA and
+    # B,D = HBB, so those steps then operate on the wrong subunit.
     chains = []
     chain_letters = _chain_ids(config.total_chains if not config.is_monomer else 1)
+    chain_map = getattr(config, "chain_map", None) or {}
+    uids = list(getattr(config, "uniprot_ids", []) or [])
     ci = 0
     if config.is_monomer:
         seq = sequences[mutated_idx] if mutated_idx < len(sequences) else sequences[0]
         seq = apply_mutation(seq, mut_mature)
-        chains.append({"protein": {"id": chain_letters[0], "sequence": seq}})
+        mono = (chain_map.get(uids[0]) if uids else None) or chain_letters
+        chains.append({"protein": {"id": mono[0], "sequence": seq}})
     else:
         for j, seq in enumerate(sequences):
             use_seq = apply_mutation(seq, mut_mature) if j == mutated_idx else seq
             copies = stoich[j] if j < len(stoich) else 1
-            for _ in range(copies):
-                if ci >= len(chain_letters):
+            mapped = list(chain_map.get(uids[j], [])) if j < len(uids) else []
+            for k in range(copies):
+                if k < len(mapped):
+                    cid = mapped[k]
+                elif ci < len(chain_letters):
+                    cid = chain_letters[ci]
+                else:
                     break
-                chains.append({"protein": {"id": chain_letters[ci], "sequence": use_seq}})
+                chains.append({"protein": {"id": cid, "sequence": use_seq}})
                 ci += 1
+        # Deterministic, alphabetical chain order in the written assembly.
+        chains.sort(key=lambda c: c["protein"]["id"])
     return {"version": 1, "sequences": chains}
 
 
@@ -168,24 +184,45 @@ def _run_local_boltz(binary, yaml_path, out_dir, config) -> str | None:
     if config.boltz2.use_msa_server:
         cmd.append("--use_msa_server")
     cmd += list(config.boltz2.extra_flags)
-    env = dict(os.environ, HF_HUB_OFFLINE="1")
+    # HF_HUB_OFFLINE=1 forbade boltz from fetching its model weights, so the
+    # first run on a clean machine always failed - and DEVNULL discarded the
+    # only explanation, leaving "Local boltz produced no structure" as the sole
+    # diagnostic. Keep offline mode opt-in and keep the output.
+    env = dict(os.environ)
+    if os.environ.get("PROTEOFORM_BOLTZ_OFFLINE", "0") == "1":
+        env["HF_HUB_OFFLINE"] = "1"
+    log_path = os.path.join(out_dir, "boltz_run.log")
     log.info("Local boltz: %s", " ".join(cmd))
     try:
-        subprocess.run(cmd, env=env, timeout=3600,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with open(log_path, "w") as lf:
+            lf.write("$ " + " ".join(cmd) + "\n\n")
+            lf.flush()
+            proc = subprocess.run(cmd, env=env, timeout=3600,
+                                  stdout=lf, stderr=subprocess.STDOUT)
     except Exception as e:
         log.warning("Local boltz run failed: %s", e)
+        return None
+    if proc.returncode != 0:
+        log.error("Local boltz exited with code %s; see %s",
+                  proc.returncode, log_path)
         return None
     return _find_boltz_cif(out_dir)
 
 
 def _find_boltz_cif(out_dir: str) -> str | None:
     """Find the predicted mmCIF (``*_model_0.cif``) in a boltz output tree."""
+    # `endswith("_model_0.cif") or endswith(".cif")` makes the first test
+    # redundant and returns whatever os.walk happens to yield first - an
+    # arbitrary diffusion sample as soon as more than one is requested.
+    cifs = []
     for root, _, files in os.walk(out_dir):
         for f in files:
-            if f.endswith("_model_0.cif") or f.endswith(".cif"):
-                return os.path.join(root, f)
-    return None
+            if f.endswith((".cif", ".mmcif")):
+                cifs.append(os.path.join(root, f))
+    if not cifs:
+        return None
+    rank0 = [p for p in cifs if p.endswith("_model_0.cif")]
+    return sorted(rank0 or cifs)[0]
 
 
 # ---------------------------------------------------------------------------

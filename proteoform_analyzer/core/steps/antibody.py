@@ -816,6 +816,58 @@ def _merge_pdb_records(out_path: str, parts: list[tuple[str, set[str]]]) -> None
         out.write("END\n")
 
 
+def _superposed_antibody_lines(design: str, target_pdb: str,
+                               ab_chains: set[str]):
+    """Antibody ATOM lines of ``design`` moved into ``target_pdb``'s frame.
+
+    RF2 re-predicts the complex, so a design's coordinates are in RF2's own
+    frame. Concatenating its H/L chains with the ORIGINAL assembly without a
+    superposition places the antibody at an arbitrary position relative to the
+    target, which is what the ``*_fullassembly.pdb`` files did. Superpose on
+    the design's own target chain and apply that transform to the antibody.
+    Returns None when no superposition is possible.
+    """
+    import numpy as np
+    from Bio.PDB import PDBParser, Superimposer
+    parser = PDBParser(QUIET=True)
+    try:
+        d = parser.get_structure("d", design)[0]
+        t = parser.get_structure("t", target_pdb)[0]
+    except Exception as exc:
+        log.warning("Could not superpose %s onto %s: %s", design, target_pdb, exc)
+        return None
+    d_t = [r["CA"] for ch in d if ch.id not in ab_chains for r in ch
+           if r.id[0] == " " and "CA" in r]
+    if len(d_t) < 10:
+        return None
+    best = None
+    for ch in t:
+        t_ca = [r["CA"] for r in ch if r.id[0] == " " and "CA" in r]
+        n = min(len(t_ca), len(d_t))
+        if n < 10:
+            continue
+        sup = Superimposer()
+        sup.set_atoms(t_ca[:n], d_t[:n])
+        if best is None or sup.rms < best[0]:
+            best = (sup.rms, sup.rotran)
+    if best is None:
+        return None
+    rot, tran = best[1]
+    out = []
+    with open(design) as fh:
+        for line in fh:
+            if not line.startswith(("ATOM", "HETATM")):
+                continue
+            if line[21] not in ab_chains:
+                continue
+            xyz = np.array([float(line[30:38]), float(line[38:46]),
+                            float(line[46:54])])
+            x, y, z = xyz @ rot + tran
+            out.append(f"{line[:30]}{x:8.3f}{y:8.3f}{z:8.3f}"
+                       f"{line[54:].rstrip()}\n")
+    return out or None
+
+
 def _build_viewer_complexes(paths: dict, target_pdb: str,
                             designs_dir: str) -> list[str]:
     """Write antibody–target complex PDBs for the 3D structure viewer.
@@ -865,8 +917,27 @@ def _build_viewer_complexes(paths: dict, target_pdb: str,
         if full_ok and ab_present:
             full = os.path.join(complexes_dir, f"{stem}_fullassembly.pdb")
             try:
-                _merge_pdb_records(full, [(design, ab_present),
-                                          (target_pdb, target_chains)])
+                ab_lines = (_superposed_antibody_lines(design, target_pdb,
+                                                       ab_present)
+                            if has_target else None)
+                if ab_lines is None:
+                    if has_target:
+                        log.warning("Could not superpose design %s onto the "
+                                    "full assembly; skipping %s rather than "
+                                    "writing an arbitrarily placed antibody",
+                                    stem, os.path.basename(full))
+                        continue
+                    _merge_pdb_records(full, [(design, ab_present),
+                                              (target_pdb, target_chains)])
+                else:
+                    with open(full, "w") as out:
+                        for line in ab_lines:
+                            out.write(line)
+                        with open(target_pdb) as tf:
+                            for line in tf:
+                                if line.startswith(("ATOM", "HETATM", "TER")):
+                                    out.write(line)
+                        out.write("END\n")
                 written.append(full)
             except OSError as exc:
                 log.warning("Could not write full-assembly complex for %s: %s",
@@ -1057,6 +1128,29 @@ def run_antibody(config, paths: dict) -> StepResult:
                           outputs=outputs)
 
     n = len(glob.glob(os.path.join(designs_dir, "*.pdb")))
+    # Apply the configured interface-quality filter rather than only naming it
+    # in the step message: every extracted design was previously reported as a
+    # design "passing RF2 pAE < x, RMSD < y" without any filtering taking place.
+    n_pass = None
+    if os.path.isfile(scores_tsv):
+        try:
+            import pandas as _pd
+            from ..viz import _antibody_score_cols
+            _sdf = _pd.read_csv(scores_tsv, sep=None, engine="python")
+            _tag_c, _pae_c, _rmsd_c, _ = _antibody_score_cols(_sdf)
+            if _pae_c is not None and _rmsd_c is not None:
+                _keep = ((_pd.to_numeric(_sdf[_pae_c], errors="coerce")
+                          < float(config.antibody.rf2_pae_max))
+                         & (_pd.to_numeric(_sdf[_rmsd_c], errors="coerce")
+                            < float(config.antibody.rmsd_max)))
+                _sdf["passes_filter"] = _keep
+                _sdf.to_csv(scores_tsv, sep="\t", index=False)
+                n_pass = int(_keep.sum())
+            else:
+                log.warning("scores.tsv has no pAE/RMSD columns; the interface "
+                            "quality filter was NOT applied")
+        except Exception as e:
+            log.warning("Could not apply the RF2 pAE/RMSD filter: %s", e)
     outputs.append(designs_dir)
 
     # Build antibody–target complex PDBs for the 3D viewer: a guaranteed
@@ -1079,9 +1173,14 @@ def run_antibody(config, paths: dict) -> StepResult:
             outputs=outputs, data=context)
 
     context["n_designs_collected"] = n
+    context["n_designs_passing_filter"] = n_pass
     msg = (f"RFAntibody complete (local quiver CLI): collected {n} designed "
-           f"complex(es) against {len(hotspots)} hotspot(s). "
-           f"Filter by RF2 pAE<{config.antibody.rf2_pae_max}, "
-           f"RMSD<{config.antibody.rmsd_max}A (see scores.tsv).")
+           f"complex(es) against {len(hotspots)} hotspot(s); "
+           + (f"{n_pass} pass RF2 pAE<{config.antibody.rf2_pae_max} and "
+              f"RMSD<{config.antibody.rmsd_max}A"
+              if n_pass is not None else
+              "NO score table was available, so the pAE/RMSD filter could not "
+              "be applied and none of these designs is filtered")
+           + " (see scores.tsv).")
     log.info(msg)
     return StepResult("antibody", "ok", msg, outputs=outputs, data=context)

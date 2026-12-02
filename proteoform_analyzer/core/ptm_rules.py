@@ -158,7 +158,13 @@ _UNIPROT_DESC_RULES: tuple[tuple[str, str], ...] = (
     (r"dimethyl", "dimethylation"),
     (r"methyl", "methylation"),
     (r"phospho", "phosphorylation"),
-    (r"n6-acetyl|n-?alpha-acetyl|acetyl", "acetylation"),
+    # N-terminal alpha-amino acetylation is a DIFFERENT ptmpsi PTM from Lys
+    # side-chain acetylation. Mapping it to "acetylation" made ptm_allowed()
+    # reject it on every non-Lys N-terminus, so observed N-terminal
+    # acetylation sites were dropped from the auto-fetched set instead of
+    # being modelled as alpha-acetylation.
+    (r"n-?alpha-acetyl|n-?term\w*\s+acetyl", NTERMINAL_PTM),
+    (r"n6-acetyl|acetyl", "acetylation"),
     (r"nitroso", "nitrosylation"),
     (r"glutathion", "glutathionylation"),
     (r"cysteinyl", "cysteinylation"),

@@ -88,6 +88,8 @@ def run_esm2(config, paths: dict) -> StepResult:
     all_seqs = []
     labels = []
     subunit = []
+    stems = []
+    _tag = "monomer" if getattr(config, "is_monomer", False) else "tetramer"
     n_cleaved = 0
     for idx, (uid, seq) in enumerate(zip(config.uniprot_ids, sequences)):
         region = mature_regions.get(uid)
@@ -108,6 +110,15 @@ def run_esm2(config, paths: dict) -> StepResult:
             all_seqs.append(_apply_mutation(seq, applied_mut))
             labels.append(mut)  # keep UniProt-numbered label for downstream joins
             subunit.append(uid)
+            # Canonical structure stem for downstream joins. Every other result
+            # table (tm_scores, docking_summary, md_summary, pcn_summary) is
+            # keyed by structure stem, so a table keyed only by mutation label
+            # can never be joined to them — the impact score's sequence
+            # component matched nothing and silently evaluated to 0 for every
+            # proteoform.
+            stems.append(f"wt-{config.uniprot_ids[0]}-{_tag}"
+                         if str(mut).upper() == "WT"
+                         else f"Mut_{uid}_{mut}-{_tag}")
     if n_cleaved:
         log.info("esm2: %d mutation(s) in cleaved regions excluded from embedding", n_cleaved)
 
@@ -125,7 +136,8 @@ def run_esm2(config, paths: dict) -> StepResult:
         return StepResult("esm2", "skipped", f"ESM2 embedding failed: {type(e).__name__}: {e}")
 
     np.save(os.path.join(emb_dir, "embeddings.npy"), emb)
-    df_emb = pd.DataFrame({"label": labels, "subunit": subunit})
+    df_emb = pd.DataFrame({"label": labels, "structure": stems,
+                           "subunit": subunit})
     df_emb.to_csv(os.path.join(emb_dir, "embedding_labels.csv"), index=False)
 
     # UMAP
@@ -147,7 +159,13 @@ def run_esm2(config, paths: dict) -> StepResult:
                                 random_state=42)
             proj = reducer.fit_transform(emb)
         # Build pathogenicity classification for each variant
-        pathogenicities = []
+        # Build the lookup per subunit, then project it onto the sequences that
+        # were ACTUALLY embedded. Re-walking the raw mutation lists produced one
+        # entry per configured mutation, while labels/proj skipped mutations in
+        # cleaved regions: the length mismatch raised inside the DataFrame
+        # constructor below and the whole UMAP output (plot + umap.csv) was lost
+        # through the surrounding except clause.
+        cons_by_uid = {}
         cons_list = getattr(config, "_consequences", None) or []
         for idx, uid in enumerate(config.uniprot_ids):
             cons_dict = {}
@@ -156,12 +174,12 @@ def run_esm2(config, paths: dict) -> StepResult:
                 if cons_df is not None and not cons_df.empty:
                     for mut_str, row in cons_df.iterrows():
                         cons_dict[mut_str] = row.get("Consequence", "Unknown")
-            muts = mutation_lists[idx] if idx < len(mutation_lists) else []
-            for mut in muts:
-                if mut.upper() == "WT":
-                    pathogenicities.append("WT")
-                else:
-                    pathogenicities.append(cons_dict.get(mut, "Unknown"))
+            cons_by_uid[uid] = cons_dict
+        pathogenicities = [
+            "WT" if str(mut).upper() == "WT"
+            else cons_by_uid.get(uid, {}).get(mut, "Unknown")
+            for mut, uid in zip(labels, subunit)
+        ]
 
         df_proj = pd.DataFrame({"x": proj[:, 0], "y": proj[:, 1],
                                 "label": labels, "subunit": subunit,

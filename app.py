@@ -27,6 +27,20 @@ DEPLOY_HF_ZEROGPU.md for the full matrix.
 """
 from __future__ import annotations
 
+
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+RFANTIBODY_ROOT = PROJECT_ROOT / "proteoform_analyzer" / "_vendored" / "RFantibody"
+
+# RFantibody is an OPTIONAL back-end: when its vendored source is present we put
+# it on sys.path so the antibody step can import it; when it is absent the rest
+# of the app (sequence/PTM/ESM2/PCN/TM-score/docking/the whole GUI) must still
+# start. The antibody step degrades cleanly with a message at run time.
+if (RFANTIBODY_ROOT / "src").is_dir():
+    sys.path.insert(0, str(RFANTIBODY_ROOT / "src"))
+
 import os
 import sys
 
@@ -64,11 +78,15 @@ except Exception:  # pragma: no cover - exercised only off-platform
     sys.modules["spaces"] = spaces
     _HAS_SPACES = False
 
-# Make the ESM2 in-process steps GPU-aware only when a real ZeroGPU runtime is
-# present. The package reads this env var (see core/steps/_device.py) to decide
-# whether to move torch models onto CUDA. Off-platform it stays "cpu" so the
-# dry-run and local installs behave exactly as before.
-os.environ.setdefault("PROTEOFORM_ZEROGPU", "1" if _HAS_SPACES else "0")
+# Make the ESM2 in-process steps GPU-aware only when a real ZeroGPU *runtime* is
+# present. A merely-importable ``spaces`` package is NOT a ZeroGPU runtime
+# (interface audit #27): the Hugging Face scheduler exports SPACES_ZERO_GPU /
+# SPACE_ZERO_GPU on an actual ZeroGPU Space. The package reads PROTEOFORM_ZEROGPU
+# (see core/steps/_device.py) to decide whether to move torch models onto CUDA;
+# off-platform it stays "cpu" so dry-runs and local installs behave as before.
+_ZEROGPU_RUNTIME = bool(
+    os.environ.get("SPACES_ZERO_GPU") or os.environ.get("SPACE_ZERO_GPU"))
+os.environ.setdefault("PROTEOFORM_ZEROGPU", "1" if _ZEROGPU_RUNTIME else "0")
 
 # ---------------------------------------------------------------------------
 # 2) Import the application package. On a Space the repo root holds this app.py
@@ -89,60 +107,76 @@ from proteoform_analyzer.gui import build_app  # noqa: E402
 #    step modules *after* import; it is a no-op decorator off-platform.
 # ---------------------------------------------------------------------------
 def _install_gpu_wrappers() -> None:
-    try:
-        from proteoform_analyzer.core.steps import esm2 as _esm2
+    import importlib
 
-        if hasattr(_esm2, "_embed_sequences") and not getattr(
-            _esm2._embed_sequences, "_zerogpu_wrapped", False
-        ):
-            _wrapped = spaces.GPU(duration=120)(_esm2._embed_sequences)
-            _wrapped._zerogpu_wrapped = True  # type: ignore[attr-defined]
-            _esm2._embed_sequences = _wrapped
-    except Exception:
-        pass
-
-    try:
-        from proteoform_analyzer.core.steps import ddg as _ddg
-
-        if hasattr(_ddg, "_esm2_zeroshot_ddg") and not getattr(
-            _ddg._esm2_zeroshot_ddg, "_zerogpu_wrapped", False
-        ):
-            _wrapped = spaces.GPU(duration=120)(_ddg._esm2_zeroshot_ddg)
-            _wrapped._zerogpu_wrapped = True  # type: ignore[attr-defined]
-            _ddg._esm2_zeroshot_ddg = _wrapped
-    except Exception:
-        pass
+    for mod_name, fn_name in (
+        ("proteoform_analyzer.core.steps.esm2", "_embed_sequences"),
+        ("proteoform_analyzer.core.steps.ddg", "_esm2_zeroshot_ddg"),
+    ):
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception as exc:
+            print(f"[warn] ZeroGPU: cannot import {mod_name} ({exc})", flush=True)
+            continue
+        fn = getattr(mod, fn_name, None)
+        if fn is None:
+            # A rename here silently disables GPU allocation: say so loudly.
+            print(f"[warn] ZeroGPU: {mod_name}.{fn_name} not found; that step "
+                  "will run on CPU.", flush=True)
+            continue
+        if getattr(fn, "_zerogpu_wrapped", False):
+            continue
+        wrapped = spaces.GPU(duration=120)(fn)
+        wrapped._zerogpu_wrapped = True  # type: ignore[attr-defined]
+        setattr(mod, fn_name, wrapped)
 
 
 _install_gpu_wrappers()
 
-import subprocess
 from pathlib import Path
+import subprocess
 
-ROOT = Path(__file__).resolve().parent
-RFANTIBODY_ROOT = ROOT / "_vendored" / "RFantibody"
+APP_ROOT = Path(__file__).resolve().parent
+RFANTIBODY_ROOT = APP_ROOT / "proteoform_analyzer" / "_vendored" / "RFantibody"
+
+DOWNLOAD_SCRIPT = RFANTIBODY_ROOT / "include" / "download_weights.sh"
 WEIGHTS_DIR = RFANTIBODY_ROOT / "weights"
-DOWNLOAD_SCRIPT = RFANTIBODY_ROOT / "scripts" / "download_weights.sh"  # adjust path
 
-def ensure_rfantibody_weights() -> None:
-    if WEIGHTS_DIR.exists() and any(WEIGHTS_DIR.iterdir()):
-        return
+_RFANTIBODY_WEIGHTS = ("RFdiffusion_Ab.pt", "ProteinMPNN_v48_noise_0.2.pt", "RF2_ab.pt")
 
-    WEIGHTS_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Example: bash download_weights.sh --output <dir>
-    cmd = [
-        "bash",
-        str(DOWNLOAD_SCRIPT),
-        "--output",
-        str(WEIGHTS_DIR),
-    ]
+def ensure_rfantibody_weights():
+    """Provision the RFantibody weights, but never block app start-up.
 
-    subprocess.run(cmd, check=True, cwd=str(RFANTIBODY_ROOT))
+    RFantibody is optional, so a missing vendored tree or a failed download must
+    not stop the GUI from launching (interface audit #9). The vendored
+    download_weights.sh is a no-op whenever a ``weights/`` directory already
+    exists; a fresh checkout ships an EMPTY ``weights/``, so pre-creating it (or
+    leaving it in place) means the download never runs (interface audit #8).
+    Clear an empty/partial directory first, then let the script create it.
+    """
+    if os.environ.get("PROTEOFORM_SKIP_WEIGHTS"):
+        return  # explicit opt-out (e.g. the CPU Docker image, which has no GPU)
+    if not DOWNLOAD_SCRIPT.is_file():
+        return  # RFantibody not vendored
+    if all((WEIGHTS_DIR / f).is_file() for f in _RFANTIBODY_WEIGHTS):
+        return  # already provisioned
+    # Remove an empty weights/ so the script's `[ ! -d weights ]` guard passes.
+    if WEIGHTS_DIR.is_dir() and not any(WEIGHTS_DIR.iterdir()):
+        try:
+            WEIGHTS_DIR.rmdir()
+        except OSError:
+            pass
+    try:
+        subprocess.run(["bash", str(DOWNLOAD_SCRIPT)],
+                       check=True, cwd=str(RFANTIBODY_ROOT))
+    except Exception as exc:  # network down, no GPU host, etc.
+        print(f"[warn] RFantibody weights not provisioned ({exc}); "
+              "the antibody-design step will download them on first use or skip.",
+              flush=True)
 
-# Call early, before loading any RFantibody model
+
 ensure_rfantibody_weights()
-
 
 # Build the Gradio app at import time so ``gradio``'s auto-reload and the Spaces
 # runtime can both find a module-level ``demo``/``app`` object.

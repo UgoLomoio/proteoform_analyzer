@@ -8,7 +8,18 @@ __author__ = 'Thomas Holder'
 __version__ = '1.1'
 __license__ = 'BSD-2-Clause'
 
-from pymol import cmd, CmdException
+try:
+    from pymol import cmd, CmdException
+except ImportError:  # pragma: no cover - PyMOL plugin, not pipeline code
+    # This file is the upstream PyMOL TMalign plugin (Thomas Holder, BSD-2),
+    # not part of the analysis engine: the pipeline's TM-score step is
+    # core.steps.tmscore, which shells out to the vendored binary. Importing
+    # the package tree (pkgutil.walk_packages, autodoc, pytest collection)
+    # used to die here on the bare `from pymol import ...`.
+    cmd = None
+
+    class CmdException(Exception):
+        pass
 
 
 def save_pdb_without_ter(filename, selection, **kwargs):
@@ -245,19 +256,22 @@ SEE ALSO
     return tmalign(mobile, target, args, exe, ter, transform, quiet=quiet)
 
 # pymol commands
-cmd.extend('alignwithanymethod', alignwithanymethod)
-cmd.extend('tmalign', tmalign)
-cmd.extend('tmscore', tmscore)
-cmd.extend('mmalign', tmalign)
+# Register the commands only inside a real PyMOL session (cmd is None when
+# this module is imported outside PyMOL, e.g. during package collection).
+if cmd is not None:
+    cmd.extend('alignwithanymethod', alignwithanymethod)
+    cmd.extend('tmalign', tmalign)
+    cmd.extend('tmscore', tmscore)
+    cmd.extend('mmalign', tmalign)
 
-# autocompletion
-cmd.auto_arg[0].update({
-    'tmalign': cmd.auto_arg[0]['align'],
-    'tmscore': cmd.auto_arg[0]['align'],
-    'mmalign': cmd.auto_arg[0]['align'],
-})
-cmd.auto_arg[1].update({
-    'tmalign': cmd.auto_arg[1]['align'],
-    'tmscore': cmd.auto_arg[1]['align'],
-    'mmalign': cmd.auto_arg[1]['align'],
-})
+    # autocompletion
+    cmd.auto_arg[0].update({
+        'tmalign': cmd.auto_arg[0]['align'],
+        'tmscore': cmd.auto_arg[0]['align'],
+        'mmalign': cmd.auto_arg[0]['align'],
+    })
+    cmd.auto_arg[1].update({
+        'tmalign': cmd.auto_arg[1]['align'],
+        'tmscore': cmd.auto_arg[1]['align'],
+        'mmalign': cmd.auto_arg[1]['align'],
+    })

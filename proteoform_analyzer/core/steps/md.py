@@ -39,13 +39,27 @@ def _add_terminal_oxt(pdb_path):
             if not residues:
                 continue
             last_res = residues[-1]
-            if "OXT" not in last_res:
-                # Add OXT atom at the same position as O but offset
+            if "OXT" not in last_res and all(a in last_res
+                                             for a in ("C", "O", "CA")):
                 from Bio.PDB import Atom
-                o_atom = last_res["O"]
-                oxt_coord = o_atom.get_coord().copy()
-                # Place OXT slightly offset from O
-                oxt_coord[0] += 0.5
+                # OXT is the second carboxylate oxygen: ~1.25 A from C, on the
+                # opposite side of the CA->C axis from O. Build it by
+                # reflecting O through that axis.
+                #
+                # The previous construction placed OXT 0.5 A from O. Two oxygens
+                # 0.5 A apart is a hard steric clash whose Lennard-Jones energy
+                # is enormous; a short minimisation cannot relieve it and the
+                # Langevin integrator then diverges ("Particle coordinate is
+                # NaN"), which is the documented failure mode of these runs.
+                c = last_res["C"].get_coord().astype(float)
+                o = last_res["O"].get_coord().astype(float)
+                ca = last_res["CA"].get_coord().astype(float)
+                u = c - ca
+                nu = float(np.linalg.norm(u))
+                u = u / nu if nu > 1e-6 else np.array([1.0, 0.0, 0.0])
+                v = o - c
+                v_par = float(np.dot(v, u)) * u
+                oxt_coord = (c + v_par - (v - v_par)).astype("f")
                 oxt = Atom.Atom("OXT", oxt_coord, 1.0, 1.0, " ", "OXT", 1, "O")
                 last_res.add(oxt)
     io = PDBIO()
@@ -53,8 +67,33 @@ def _add_terminal_oxt(pdb_path):
     io.save(pdb_path)
 
 
+def _modified_residue_skip(name, pdb_path):
+    """Return a skip result when ``pdb_path`` has a modified amino acid, else None.
+
+    A modified residue (e.g. the PTM-Psi residue) has no template in the
+    standard force field. The old protein-only filter silently deleted it, so
+    the trajectory belonged to a deletion mutant, not the proteoform. Skip with
+    a stated reason instead: a missing RMSD is excluded from the impact score,
+    an RMSD for the wrong molecule is not.
+    """
+    from ._pdb_utils import modified_residues
+    mods = modified_residues(pdb_path)
+    if not mods:
+        return None
+    sites = ", ".join(f"{r}{n}{c}" for c, n, _i, r in mods[:6])
+    more = f" (+{len(mods) - 6} more)" if len(mods) > 6 else ""
+    reason = (f"modified residue(s) {sites}{more} have no force-field "
+              f"template; not simulated")
+    log.warning("%s: %s", name, reason)
+    return {"rmsd_final": None, "skipped": reason}
+
+
 def _run_openmm_single(name, pdb_path, md_cfg, md_dir):
     """Run a short OpenMM simulation on one structure. Returns dict of outputs."""
+    skip = _modified_residue_skip(name, pdb_path)
+    if skip is not None:
+        return skip
+
     import openmm
     from openmm import app
     import mdtraj
@@ -66,19 +105,16 @@ def _run_openmm_single(name, pdb_path, md_cfg, md_dir):
 
     # Load PDB and strip non-protein HETATMs (e.g. heme, waters, ions) that
     # the standard forcefield cannot template.  Keep only amino-acid residues.
-    from Bio.PDB import PDBParser, PDBIO, Select
+    from Bio.PDB import PDBParser, PDBIO
+    from ._pdb_utils import protein_residue_select
+
     parser = PDBParser(QUIET=True)
     struct = parser.get_structure("p", pdb_path)
-
-    class ProteinOnly(Select):
-        def accept_residue(self, residue):
-            from Bio.PDB.Polypeptide import is_aa
-            return is_aa(residue, standard=True)
 
     clean_pdb = os.path.join(out_dir, "clean.pdb")
     io = PDBIO()
     io.set_structure(struct)
-    io.save(clean_pdb, ProteinOnly())
+    io.save(clean_pdb, protein_residue_select())
 
     # Add terminal OXT atoms to C-terminal residues (needed by OpenMM forcefield)
     _add_terminal_oxt(clean_pdb)
@@ -113,16 +149,43 @@ def _run_openmm_single(name, pdb_path, md_cfg, md_dir):
                                        1.0 / unit.picoseconds,
                                        md_cfg.timestep_fs * unit.femtoseconds)
     sim = app.Simulation(modeller.topology, system, integrator)
+
+    # Minimize
+    sim.context.setPositions(modeller.positions)
+    log.info("%s: minimizing...", name)
+    # maxIterations=10 stops long before the structure is relaxed: added
+    # hydrogens, the rebuilt terminal OXT and grafted PTM side chains all leave
+    # residual clashes that ten L-BFGS steps cannot remove, and the integrator
+    # then diverges. 0 = minimize to convergence.
+    sim.minimizeEnergy(maxIterations=0)
+
+    # Equilibrate before production. md_cfg.nvt_steps / npt_steps /
+    # pressure_bar were configurable but never used: production ran straight
+    # off the minimized coordinates and no barostat was ever added, so an
+    # "explicit solvent, NPT" configuration in fact produced an unequilibrated
+    # constant-volume run.
+    sim.context.setVelocitiesToTemperature(md_cfg.temperature_k * unit.kelvin)
+    nvt = int(getattr(md_cfg, "nvt_steps", 0) or 0)
+    if nvt:
+        log.info("%s: NVT equilibration, %d steps...", name, nvt)
+        sim.step(nvt)
+    npt = int(getattr(md_cfg, "npt_steps", 0) or 0)
+    if npt and not getattr(md_cfg, "implicit_solvent", False):
+        system.addForce(mm.MonteCarloBarostat(
+            md_cfg.pressure_bar * unit.bar,
+            md_cfg.temperature_k * unit.kelvin))
+        sim.context.reinitialize(preserveState=True)
+        log.info("%s: NPT equilibration, %d steps...", name, npt)
+        sim.step(npt)
+
+    # Attach reporters only now, so trajectory.pdb / log.csv (and the RMSD,
+    # RMSF and energy analyses read from them) cover the production run only,
+    # not the minimisation and NVT/NPT equilibration frames.
     sim.reporters.append(app.PDBReporter(os.path.join(out_dir, "trajectory.pdb"), 100))
     sim.reporters.append(app.StateDataReporter(
         os.path.join(out_dir, "log.csv"), 100,
         step=True, time=True, potentialEnergy=True, temperature=True, speed=True))
 
-    # Minimize
-    sim.context.setPositions(modeller.positions)
-    log.info("%s: minimizing...", name)
-    sim.minimizeEnergy(maxIterations=10)
-    # NVT-ish: just run production in one go for speed (fast config)
     log.info("%s: running %d steps...", name, md_cfg.production_steps)
     sim.step(md_cfg.production_steps)
 
@@ -133,6 +196,13 @@ def _run_openmm_single(name, pdb_path, md_cfg, md_dir):
 
     # Analysis: RMSD via mdtraj
     traj = mdtraj.load(os.path.join(out_dir, "trajectory.pdb"))
+    # Restrict to C-alpha atoms. trajectory.pdb contains every atom, including
+    # the hydrogens Modeller added, so the values reported (and plotted, and
+    # published) as "C-alpha RMSD" / "per-residue RMSF" were all-atom and
+    # per-atom quantities.
+    _ca = traj.topology.select("name CA")
+    if len(_ca):
+        traj = traj.atom_slice(_ca)
     rmsd = mdtraj.rmsd(traj, traj, 0) * 10.0  # nm -> Angstrom
     time_ps = np.arange(len(rmsd)) * md_cfg.timestep_fs * 100 / 1000.0  # ps
 
@@ -194,7 +264,11 @@ def _run_openmm_single(name, pdb_path, md_cfg, md_dir):
             plt.close()
 
     return {
-        "rmsd_final": float(rmsd[-1]) if len(rmsd) else None,
+        # A diverged trajectory yields non-finite coordinates and a NaN RMSD.
+        # Reporting that as a number lets downstream consumers treat a failed
+        # simulation as a measured value; report "no value" instead.
+        "rmsd_final": (float(rmsd[-1])
+                       if len(rmsd) and np.isfinite(rmsd[-1]) else None),
         "rmsd_plot": rmsd_plot, "rmsf_plot": rmsf_plot, "energy_plot": energy_plot,
         "rmsd_csv": rmsd_csv, "rmsf_csv": rmsf_csv,
         "trajectory": os.path.join(out_dir, "trajectory.pdb"),
@@ -256,7 +330,7 @@ def run_md(config, paths: dict) -> StepResult:
     df.to_csv(csv, index=False)
     outputs.append(csv)
 
-    n_ok = sum(1 for r in results if "rmsd_final" in r)
+    n_ok = sum(1 for r in results if r.get("rmsd_final") is not None)
     n_sk = sum(1 for r in results if r.get("skipped"))
     return StepResult(
         "md", "ok" if n_ok else "skipped",

@@ -205,20 +205,31 @@ def _resolve_sites(config, paths: dict) -> list[tuple[str, str, str | None]]:
             # Sites are UniProt-numbered, but literature on matured proteins
             # often uses mature-chain numbering (e.g. TTR Cys10 = UniProt
             # Cys30): detect that case by residue identity and renumber.
-            _region = _mature_regions.get(uid) if uid else None
-            if uid and _region:
+            #
+            # A pair whose uniprot_id is None (the shipped TTR PTM preset writes
+            # all seven sites that way) used to skip BOTH the renumbering and
+            # the cleaved-region guard. The site was then resolved against the
+            # structure by name-matching alone, so a panel mixing conventions
+            # - "CYS10" meaning mature Cys10 next to "THR23" meaning UniProt
+            # Thr23 - is silently applied under two different conventions, and
+            # a site that falls in the cleaved signal peptide is matched to a
+            # same-named residue elsewhere in the mature chain.
+            _uids = [u for u in (getattr(config, "uniprot_ids", None) or []) if u]
+            _eff_uid = uid or (_uids[0] if len(_uids) == 1 else None)
+            _region = _mature_regions.get(_eff_uid) if _eff_uid else None
+            if _eff_uid and _region:
                 if _seqs is None:
                     _seqs = _sequences_by_uid(config, paths)
                 _pos, _note = _normalize_site_to_uniprot(
-                    aa3, _pos, uid, _region, _seqs.get(uid))
+                    aa3, _pos, _eff_uid, _region, _seqs.get(_eff_uid))
                 if _note:
                     log.info("PTM pair %s: %s", triple, _note)
-            if uid and is_cleaved_site(_mature_regions.get(uid), _pos):
-                reg = _mature_regions[uid]
+            if _eff_uid and is_cleaved_site(_mature_regions.get(_eff_uid), _pos):
+                reg = _mature_regions[_eff_uid]
                 log.warning(
                     "PTM pair %s: site %s%d lies in the proteolytically cleaved "
                     "region of %s (mature chain %d-%d); skipped",
-                    triple, aa3, _pos, uid, reg[0], reg[1])
+                    triple, aa3, _pos, _eff_uid, reg[0], reg[1])
                 continue
             out.append((f"{aa3}{_pos}", str(ptm_type).lower().strip(), uid))
         return out
@@ -379,6 +390,7 @@ def generate_ptms(config, paths: dict) -> StepResult:
     # residue identity so we never modify the wrong residue. Sites that can't be
     # verified are skipped with a warning.
     outputs = []
+    site_map = []   # which structural residue each site actually resolved to
     n_ptms = 0
     n_skipped = 0
     for residue, ptm_type, uid in sites:
@@ -396,6 +408,7 @@ def generate_ptms(config, paths: dict) -> StepResult:
             try:
                 p = Protein(filename=pdb_path)
                 applied = 0
+                applied_sel = []
                 mature_pos = to_mature_pos(_mature_regions.get(uid), seq_pos)
                 _offsets = offsets_by_pdb.get(pdb_path) or {}
                 for chain in chains:
@@ -416,6 +429,7 @@ def generate_ptms(config, paths: dict) -> StepResult:
                         with _HisDefault():
                             p.modify(selector, ptm_type)
                         applied += 1
+                        applied_sel.append(selector)
                     except Exception as e:
                         log.warning("PTM %s on %s chain %s (selector %s) failed: %s",
                                     ptm_type, residue, chain, selector, e)
@@ -427,9 +441,33 @@ def generate_ptms(config, paths: dict) -> StepResult:
                 p.write_pdb(out_file)
                 outputs.append(out_file)
                 n_ptms += 1
-                log.info("PTM %s @ %s on %s -> %s", ptm_type, residue, mutant_name, out_file)
+                # Record WHICH structural residue was modified. The output file
+                # name only repeats the requested spec, so with the name-match
+                # fallbacks in _resnum there was no way to tell afterwards
+                # whether "CYS10" meant mature Cys10 or UniProt Cys10.
+                site_map.append({
+                    "structure": mutant_name, "ptm": ptm_type,
+                    "site_spec": residue, "uniprot_pos": seq_pos,
+                    "mature_pos": mature_pos,
+                    "resolved_selectors": ";".join(applied_sel),
+                })
+                log.info("PTM %s @ %s on %s -> %s (resolved to %s)",
+                         ptm_type, residue, mutant_name, out_file,
+                         ", ".join(applied_sel))
             except Exception as e:
                 log.error("PTM %s @ %s on %s failed: %s", ptm_type, residue, mutant_name, e)
+
+    if site_map:
+        try:
+            import csv as _csv
+            map_path = os.path.join(paths["ptms"], "ptm_site_map.csv")
+            with open(map_path, "w", newline="") as fh:
+                w = _csv.DictWriter(fh, fieldnames=list(site_map[0].keys()))
+                w.writeheader()
+                w.writerows(site_map)
+            outputs.append(map_path)
+        except Exception as e:  # pragma: no cover - provenance only
+            log.warning("could not write ptm_site_map.csv: %s", e)
 
     if n_ptms == 0:
         return StepResult(

@@ -1,5 +1,7 @@
 [build-system]
-requires = ["setuptools>=64", "wheel"]
+# setuptools >= 77 for the SPDX `license` string (the TOML-table form is
+# deprecated and slated to become an error).
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,27 +9,35 @@ name = "proteoform-analyzer"
 version = "3.7.0"
 description = "Mutation & PTM effect analysis for oligomeric proteins (proteoform pipeline)."
 readme = "README.md"
-requires-python = ">=3.9"
-license = { text = "MIT" }
+requires-python = ">=3.10"
+license = "MIT"
 authors = [{ name = "Proteoform Analyzer contributors" }]
 keywords = ["bioinformatics", "proteoform", "mutation", "PTM", "docking",
             "molecular-dynamics", "structural-biology"]
 
-# Core runtime deps (kept in sync with requirements.txt).
+# Core runtime deps (lower bounds only). Exact, co-resolved pins for the Docker
+# image live in ../docker/requirements-*.txt + constraints-*.txt; the Hugging
+# Face Space builds from ../requirements.txt. These three sets are maintained
+# separately -- this list is the minimum for `pip install .` to import and run
+# the GUI/CLI.
 dependencies = [
     "numpy>=1.24",
-    "pandas>=1.5",
+    "pandas>=2.0,<3",
     "scipy>=1.10",
     "scikit-learn>=1.2",
     "networkx>=3.0",
-    "biopython>=1.81",
+    "biopython>=1.84",
     "rdkit>=2023.3",
+    "gemmi>=0.6",
     "cdlib>=0.3.0",
+    "igraph>=0.11",
+    "leidenalg>=0.10",
     "matplotlib>=3.7",
     "seaborn>=0.12",
     "plotly>=5.18",
-    "gradio>=4.0",
+    "gradio>=5.0,<6",
     "requests>=2.28",
+    "httpx>=0.24",
     "PyYAML>=6.0",
     "tqdm>=4.64",
 ]
@@ -47,7 +57,9 @@ esm = [
 ]
 
 # --- Small-molecule docking receptor/ligand prep (AutoDock Vina path) ---
-# NOTE: the `vina` executable itself is a system binary (see README).
+# NOTE: the `vina` and `obabel` executables are system binaries (see README).
+# xyz2mol (imported by the vendored ptmpsi PTM grafting) is not on PyPI:
+#   pip install "xyz2mol @ git+https://github.com/jensengroup/xyz2mol.git@9ec591dd01bb4793fc221c526d5f7a19c05d0aca"
 dock = [
     "meeko>=0.5",
 ]
@@ -57,6 +69,8 @@ dock = [
 design = [
     "torch>=2.0",
     "pytorch-lightning>=2.0",
+    "omegaconf>=2.3,<2.4",
+    "torchmetrics>=1.0",
     "torch-scatter>=2.1",
     "wandb>=0.15",
     "openbabel-wheel>=3.1",
@@ -66,13 +80,15 @@ design = [
 # MHC-I is fully local via MHCflurry. MHC-II (NetMHCIIpan 4.3 BA) is served by
 # the IEDB web API and needs only outbound HTTPS (no extra package).
 mhc = [
-    "mhcflurry>=2.0",
+    "mhcflurry>=2.2",
+    "torch>=2.0",
 ]
 
 # --- Protein contact network: infomap community algorithm ---
 # cdlib is a core dep; infomap additionally needs wurlitzer to silence its
 # native C++ stdout (otherwise the step logs a warning and skips infomap).
 pcn = [
+    "infomap>=2.7",
     "wurlitzer>=3.0",
 ]
 
@@ -100,9 +116,10 @@ all = [
     "mdtraj>=1.9", "openmm>=8.0",
     "fair-esm>=2.0", "torch>=2.0", "umap-learn>=0.5",
     "meeko>=0.5",
-    "pytorch-lightning>=2.0", "torch-scatter>=2.1", "wandb>=0.15", "openbabel-wheel>=3.1",
-    "mhcflurry>=2.0",
-    "wurlitzer>=3.0",
+    "pytorch-lightning>=2.0", "omegaconf>=2.3,<2.4", "torchmetrics>=1.0",
+    "torch-scatter>=2.1", "wandb>=0.15", "openbabel-wheel>=3.1",
+    "mhcflurry>=2.2",
+    "infomap>=2.7", "wurlitzer>=3.0",
     "kaleido>=0.2",
     "boltz_api>=0.1",
 ]
@@ -114,11 +131,36 @@ proteoform-analyzer = "proteoform_analyzer.cli:main"
 "Reference paper" = "https://doi.org/10.1038/s41540-025-00582-2"
 
 [tool.setuptools]
-# This project is distributed as a single package directory that also carries
-# vendored back-ends under _vendored/ (DiffSBDD, P2Rank, pcn_miner, ptmpsi,
-# TMalign). Those are shipped as package data, not importable subpackages.
-packages = ["proteoform_analyzer"]
+# This directory IS the `proteoform_analyzer` package (package-dir maps it to
+# "."). setuptools does not recurse into an explicit `packages` list, so every
+# importable subpackage must be named; subpackage directories are derived from
+# the parent mapping (proteoform_analyzer.core -> ./core).
+packages = [
+    "proteoform_analyzer",
+    "proteoform_analyzer.core",
+    "proteoform_analyzer.core.steps",
+]
 package-dir = { "proteoform_analyzer" = "." }
+# Ship ONLY what package-data lists below (no implicit MANIFEST/SCM inclusion).
+include-package-data = false
 
 [tool.setuptools.package-data]
-proteoform_analyzer = ["_vendored/**/*"]
+# Small vendored helpers that run IN-PROCESS (imported via sys.path by
+# core/steps/{ptm,proteoform,pcn}.py), the reference ligands of the docking
+# step, and the TM-align binary used by core/steps/tmscore.py (2.3 MB, linux
+# x86_64 ELF; elsewhere the step falls back to a pure-Python CA superposition).
+#
+# The heavy back-ends are deliberately NOT wheel payload (~600 MB): p2rank
+# (270 MB), RFantibody (193 MB), DiffSBDD (76 MB), ThermoMPNN (63 MB). They are
+# provided in place by a source checkout or the Docker image (which runs from
+# the source tree), and are located through the config paths in core/config.py.
+proteoform_analyzer = [
+    "_vendored/ptmpsi/**/*.py",
+    "_vendored/pcn_miner/**/*.py",
+    "_vendored/pcn_miner/tools/config.ini",
+    "_vendored/ligands/*.sdf",
+    "_vendored/ligands/*.pdbqt",
+    "_vendored/ligands/*.xyz",
+    "_vendored/tmalign_exe/TMalign_cpp",
+    "_vendored/tmalign_exe/README.md",
+]

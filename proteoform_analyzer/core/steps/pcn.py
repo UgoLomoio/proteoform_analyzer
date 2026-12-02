@@ -9,10 +9,12 @@ from __future__ import annotations
 import os
 import sys
 import logging
+import tempfile
 import numpy as np
 import pandas as pd
 
 from ..pipeline import StepResult
+from ._pdb_utils import modified_residues, relabel_modified_residues
 
 log = logging.getLogger("proteoform_analyzer.pcn")
 
@@ -31,13 +33,34 @@ def _import_pcn():
     return pcn_miner_core
 
 
-def _compute_pcn_graph(pdb_path, pcn_miner, adj_dir, min_t=4.0, max_t=8.0):
+def _compute_pcn_graph(pdb_path, pcn_miner, adj_dir, min_t=4.0, max_t=8.0,
+                       reference_pdb=None):
     p_name = os.path.basename(pdb_path).replace(".pdb", "")
     out_path = os.path.join(adj_dir, f"{p_name}_adjacency_matrix.txt")
-    atoms = pcn_miner.readPDBFile(pdb_path)
-    residues = pcn_miner.getResidueCoordinates(atoms)
+
+    # The vendored reader keeps only the 20 standard residue names, so a
+    # modified amino acid (the PTM-Psi residue) used to vanish from the graph:
+    # every PTM network had one node per chain fewer than the wild type. Only
+    # the C-alpha position is used, so relabel the residue in a scratch copy
+    # (parent name taken from the wild-type reference) and read that instead.
+    read_path, tmp = pdb_path, None
+    if modified_residues(pdb_path):
+        fd, tmp = tempfile.mkstemp(suffix=".pdb")
+        os.close(fd)
+        changed = relabel_modified_residues(pdb_path, tmp, reference_pdb)
+        log.info("%s: kept %d modified residue(s) as network nodes (%s)",
+                 p_name, len(changed),
+                 ", ".join(f"{c}{n}:{o}->{w}" for c, n, _i, o, w in changed[:4]))
+        read_path = tmp
+    try:
+        atoms = pcn_miner.readPDBFile(read_path)
+        residues = pcn_miner.getResidueCoordinates(atoms)
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.remove(tmp)
     dict_res = pcn_miner.associateResidueName(residues)
     residue_names = np.array(list(dict_res.items()))
+
     if os.path.exists(out_path):
         adj = pcn_miner.read_adj_matrix(out_path)
     else:
@@ -47,10 +70,12 @@ def _compute_pcn_graph(pdb_path, pcn_miner, adj_dir, min_t=4.0, max_t=8.0):
     return G, residue_names, p_name
 
 
-def _centrality(pdb_path, pcn_miner, paths, min_t=4.0, max_t=8.0):
+def _centrality(pdb_path, pcn_miner, paths, min_t=4.0, max_t=8.0,
+                reference_pdb=None):
     adj_dir = os.path.join(paths["pcn_outputs"], "Adj")
     os.makedirs(adj_dir, exist_ok=True)
-    G, residue_names, p_name = _compute_pcn_graph(pdb_path, pcn_miner, adj_dir, min_t, max_t)
+    G, residue_names, p_name = _compute_pcn_graph(
+        pdb_path, pcn_miner, adj_dir, min_t, max_t, reference_pdb=reference_pdb)
     res_names = np.array(residue_names[:, 1], dtype=str)
     measures = ["betweenness", "closeness", "degree_c", "eigenvector_c"]
     out = {}
@@ -67,9 +92,11 @@ def _centrality(pdb_path, pcn_miner, paths, min_t=4.0, max_t=8.0):
     return out, p_name
 
 
-def _communities(pdb_path, pcn_miner, paths, min_t=4.0, max_t=8.0):
+def _communities(pdb_path, pcn_miner, paths, min_t=4.0, max_t=8.0,
+                 reference_pdb=None):
     adj_dir = os.path.join(paths["pcn_outputs"], "Adj")
-    G, residue_names, p_name = _compute_pcn_graph(pdb_path, pcn_miner, adj_dir, min_t, max_t)
+    G, residue_names, p_name = _compute_pcn_graph(
+        pdb_path, pcn_miner, adj_dir, min_t, max_t, reference_pdb=reference_pdb)
     res_names = np.array(residue_names[:, 1], dtype=str)
     algos = ["louvain", "leiden", "infomap"]
     out = {}
@@ -119,11 +146,15 @@ def run_pcn(config, paths: dict) -> StepResult:
 
     outputs = []
     summary = []
+    # Wild-type structure: gives modified residues their parent residue name
+    # so network nodes line up with the wild type.
+    ref_pdb = next((p for p in pdbs
+                    if os.path.basename(p).lower().startswith("wt")), None)
     for pdb in pdbs:
         name = os.path.basename(pdb).replace(".pdb", "")
         log.info("PCN analysis: %s", name)
-        centrality, _ = _centrality(pdb, pcn_miner, paths)
-        comm, _ = _communities(pdb, pcn_miner, paths)
+        centrality, _ = _centrality(pdb, pcn_miner, paths, reference_pdb=ref_pdb)
+        comm, _ = _communities(pdb, pcn_miner, paths, reference_pdb=ref_pdb)
         row = {"structure": name}
         for algo, info in comm.items():
             row[f"n_coms_{algo}"] = info["n_communities"]
@@ -143,8 +174,19 @@ def run_pcn(config, paths: dict) -> StepResult:
         if cons and config.uniprot_ids:
             cons_df = cons[0]
             wt_name = next((n for n in df["structure"] if n.lower().startswith("wt")), None)
-            if wt_name and "betweenness" in centrality:
-                vals = centrality["betweenness"]
+            # `centrality` here is the loop variable left over from the LAST
+            # structure processed above, so the figure titled
+            # "Betweenness centrality - <WT>" actually showed some mutant's
+            # profile. Recompute it for the WT structure.
+            wt_centrality = {}
+            if wt_name:
+                wt_pdb = next((p for p in pdbs
+                               if os.path.basename(p)[:-4] == wt_name), None)
+                if wt_pdb:
+                    wt_centrality, _ = _centrality(wt_pdb, pcn_miner, paths,
+                                                   reference_pdb=ref_pdb)
+            if wt_name and "betweenness" in wt_centrality:
+                vals = wt_centrality["betweenness"]
                 # split by chain
                 plt.figure(figsize=(10, 5))
                 plt.plot(list(vals.values()) if isinstance(vals, dict) else vals, c="purple")

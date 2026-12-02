@@ -151,6 +151,11 @@ def _run_diffsbdd(config, paths: dict) -> StepResult:
             target_name = f.replace(".pdb", "")
             target = (resolve_structure_pdb(paths, target_name, "ligand_design")
                       or os.path.join(pdb_dir, f))
+            log.warning("DiffSBDD target chosen as the first non-WT PDB in "
+                        "alphabetical order (%s). Which proteoform gets ligands "
+                        "designed for it therefore depends on the mutation "
+                        "names; set it explicitly for a reproducible run.",
+                        target_name)
             break
     if target is None:
         # use WT
@@ -183,7 +188,35 @@ def _run_diffsbdd(config, paths: dict) -> StepResult:
                         coords.append(res["CA"].get_coord())
                         res_ids.append(f"{chain.id}:{res.id[1]}")
         coords = np.array(coords)
-        center = coords.mean(axis=0)
+        # Centre the pocket on the binding site the pocket step predicted for
+        # this structure. The previous default - the 8 residues closest to the
+        # chain-A centroid - conditions DiffSBDD on the buried core of the
+        # subunit rather than on a ligand-binding pocket, and ignores
+        # config.binding_site_* and pocket_predictions.csv entirely.
+        center = None
+        pocket_csv = os.path.join(
+            paths.get("pockets", os.path.join(paths["results"], "pockets")),
+            "pocket_predictions.csv")
+        if os.path.exists(pocket_csv):
+            try:
+                pdf = pd.read_csv(pocket_csv)
+                hit = pdf[pdf["structure"].astype(str) == str(target_name)]
+                if not hit.empty and str(hit.iloc[0].get("method")) != "geometric":
+                    r0 = hit.iloc[0]
+                    center = np.array([float(r0["center_x"]),
+                                       float(r0["center_y"]),
+                                       float(r0["center_z"])])
+                    log.info("DiffSBDD pocket centred on the predicted site "
+                             "(method=%s)", r0.get("method"))
+            except Exception as e:
+                log.warning("Could not read %s: %s", pocket_csv, e)
+        if center is None and getattr(config, "binding_site_center", None):
+            center = np.array([float(v) for v in config.binding_site_center])
+        if center is None:
+            log.warning("No predicted binding site for %s; falling back to the "
+                        "chain-A centroid, which is NOT a ligand pocket",
+                        target_name)
+            center = coords.mean(axis=0)
         dists = np.linalg.norm(coords - center, axis=1)
         # take 8 closest residues
         idx = np.argsort(dists)[:8]
@@ -197,7 +230,14 @@ def _run_diffsbdd(config, paths: dict) -> StepResult:
         openbabel.obErrorLog.StopLogging()
         from lightning_modules import LigandPocketDDPM
         from utils import get_resi_list, get_pocket
-        from generate_ligands import sample  # may not exist; we replicate the call
+        # generate_ligands.py exposes no module-level `sample`, so this import
+        # always raises and the subprocess path below is what actually runs.
+        # If a future DiffSBDD exported it, the import would succeed and the
+        # step would fall through to the "direct-API path not fully wired"
+        # skip below - a dependency update would silently turn ligand design
+        # into a no-op. Force the script path until the direct path exists.
+        raise ImportError("DiffSBDD direct-API path is not implemented; "
+                          "using generate_ligands.py")
     except Exception as e:
 
         log.info("DiffSBDD import path failed (%s); falling back to generate_ligands.py", e)

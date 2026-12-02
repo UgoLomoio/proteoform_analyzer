@@ -96,11 +96,22 @@ def _thermompnn_for_chain_local(script, checkpoint, python_exe,
         "--out_dir", chain_out,
     ]
     log.info("Local ThermoMPNN (chain %s): %s", chain, " ".join(cmd))
+    run_log = os.path.join(chain_out, "thermompnn.log")
     try:
-        subprocess.run(cmd, timeout=3600,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with open(run_log, "w") as lf:
+            lf.write("$ " + " ".join(cmd) + "\n\n")
+            lf.flush()
+            proc = subprocess.run(cmd, timeout=3600, stdout=lf,
+                                  stderr=subprocess.STDOUT)
     except Exception as e:
         log.warning("Local ThermoMPNN run failed (chain %s): %s", chain, e)
+        return None
+    # The exit code was never inspected and all output was discarded, so a
+    # failed run was indistinguishable from one that produced no matching
+    # mutations and silently became an ESM2 zero-shot fallback.
+    if proc.returncode != 0:
+        log.warning("Local ThermoMPNN exited with code %s (chain %s); see %s",
+                    proc.returncode, chain, run_log)
         return None
     return chain_out
 
@@ -130,6 +141,10 @@ def _parse_thermompnn_results(output_dir: str, chain: str,
         ]
         csv_path = sorted(preferred or candidates)[0]
 
+    if not csv_path:
+        # pd.read_csv(None) raises; a missing CSV is a normal failure mode.
+        log.warning("ThermoMPNN produced no CSV under %s", output_dir)
+        return []
     df = pd.read_csv(csv_path)
     wanted_set = set(wanted_mutations)
 
@@ -156,7 +171,8 @@ def _parse_thermompnn_results(output_dir: str, chain: str,
 
 
 def _run_thermompnn(config, wt_pdb_path: str, chains: list[str],
-                    wanted_mutations: list[str]) -> list[dict] | None:
+                    wanted_mutations: list[str],
+                    wanted_by_chain: dict | None = None) -> list[dict] | None:
     """Run local ThermoMPNN for the given chains and return filtered ddG rows.
 
     Returns None if no local ThermoMPNN install is configured or the run
@@ -179,7 +195,17 @@ def _run_thermompnn(config, wt_pdb_path: str, chains: list[str],
                                                 wt_pdb_path, chain, base_out)
         if not chain_out:
             continue
-        rows = _parse_thermompnn_results(chain_out, chain, wanted_mutations)
+        # Accept only the mutations that belong to the subunit this chain
+        # carries. Filtering the flat cross-subunit list instead meant a
+        # mutation string valid on another subunit (e.g. mature V1A exists on
+        # both HBA and HBB) was accepted from the wrong structural context,
+        # and emitted once per analyzed chain.
+        wanted = (wanted_by_chain or {}).get(chain)
+        rows = _parse_thermompnn_results(
+            chain_out, chain,
+            sorted(wanted) if wanted is not None else wanted_mutations)
+        for r in rows:
+            r["chain"] = chain
         all_rows.extend(rows)
 
     if not all_rows:
@@ -435,14 +461,42 @@ def run_ddg(config, paths: dict) -> StepResult:
     method_used = "thermompnn"
     if wt_pdb:
         log.info("Attempting local ThermoMPNN ddG prediction...")
-        # For homo-oligomers, chain A is sufficient (all chains identical)
-        # For hetero-oligomers, we'd need separate runs per subunit type
-        chains_to_analyze = ["A"]
-        if config.is_hetero:
-            chains_to_analyze = [chr(65 + i) for i in range(config.n_unique_subunits)]
+        # One representative chain per unique subunit, taken from the declared
+        # chain map. [chr(65 + i) ...] assumed subunit i sits on the i-th chain
+        # letter, which is false whenever chain_map interleaves subunits
+        # (hemoglobin: A,C = HBA and B,D = HBB). It then ran ThermoMPNN twice
+        # on the same subunit and never scored the other one at all.
+        from .structure import _get_chain_map
+        _cmap = _get_chain_map(config)
+        chain_for_uid = {}
+        for _uid in config.uniprot_ids:
+            _chs = _cmap.get(_uid) or ["A"]
+            chain_for_uid[_uid] = _chs[0]
+        chains_to_analyze = list(dict.fromkeys(chain_for_uid.values())) or ["A"]
+
+        # Per-chain accepted mutation sets (mature numbering), so a mutation is
+        # only taken from its own subunit's run.
+        wanted_by_chain: dict[str, set] = {}
+        for _idx, _uid in enumerate(config.uniprot_ids):
+            _ch = chain_for_uid.get(_uid, "A")
+            _acc = wanted_by_chain.setdefault(_ch, set())
+            for _m in (mutation_lists[_idx] if _idx < len(mutation_lists) else []):
+                if not _m or _m.upper() == "WT":
+                    continue
+                _pos = parse_mutation_pos(_m)
+                _reg = mature_regions.get(_uid)
+                if _pos is not None and _reg is not None:
+                    _mp = to_mature_pos(_reg, _pos)
+                    if _mp is None:
+                        continue
+                    _acc.add(f"{_m[0]}{_mp}{_m[-1]}")
+                else:
+                    _acc.add(_m)
 
         try:
-            rows = _run_thermompnn(config, wt_pdb, chains_to_analyze, all_wanted_mature)
+            rows = _run_thermompnn(config, wt_pdb, chains_to_analyze,
+                                   all_wanted_mature,
+                                   wanted_by_chain=wanted_by_chain)
         except Exception as e:
             log.warning("Local ThermoMPNN failed: %s", e)
             rows = None

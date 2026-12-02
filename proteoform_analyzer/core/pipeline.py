@@ -30,10 +30,18 @@ class StepResult:
 def _make_paths(config: AnalysisConfig) -> dict:
     """Create the standard results directory tree and return a paths dict."""
     base = config.results_dir()
-    # if the result path already exists we delete all contents to avoid confusion with old results
+    # Wipe the results tree only for a FULL run. Selecting a subset of steps
+    # (CLI/GUI "--steps impact_score", or re-running one failed step) used to
+    # delete every previous step's outputs first and then find nothing to read,
+    # silently turning a re-run into an empty run.
+    full_run = set(config.steps) >= set(AnalysisConfig.default_steps())
     if os.path.exists(base):
-        import shutil
-        shutil.rmtree(base)
+        if full_run and not os.environ.get("PROTEOFORM_KEEP_RESULTS"):
+            import shutil
+            shutil.rmtree(base)
+        else:
+            log.info("Partial step selection (%s): keeping the existing "
+                     "results tree at %s", ", ".join(config.steps), base)
     os.makedirs(base, exist_ok=True)
     paths = {
         "results": base,
@@ -197,6 +205,19 @@ def run_analysis(config: AnalysisConfig) -> list[StepResult]:
     )
     paths = _make_paths(config)
     results: list[StepResult] = []
+    # Steps must run in dependency order regardless of the order the caller
+    # listed them (a GUI checkbox group or a CLI --steps flag can emit
+    # 'proteoform' after the steps that enumerate proteoform structures,
+    # leaving every proteoform silently missing from their tables). Reorder
+    # into the canonical default_steps() sequence, appending any extra
+    # registered steps not named there, and preserving unknown names so they
+    # still surface as 'skipped' below.
+    _canonical = AnalysisConfig.default_steps()
+    _selected = list(dict.fromkeys(config.steps))  # de-dup, keep first positions
+    _ordered = [s for s in _canonical if s in _selected]
+    _ordered += [s for s in STEP_REGISTRY if s in _selected and s not in _ordered]
+    _ordered += [s for s in _selected if s not in _ordered]  # unknown -> skipped
+    config.steps = _ordered
     _emit(config, "pipeline", "ok", f"Starting analysis '{config.name}' with steps: {config.steps}")
     for step_name in config.steps:
         if step_name not in STEP_REGISTRY:

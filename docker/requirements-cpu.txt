@@ -1,0 +1,20 @@
+# ============================================================================
+# Proteoform Analyzer -- Docker `cpu` target
+# ----------------------------------------------------------------------------
+#   pip install -r docker/requirements-cpu.txt -c docker/constraints-cpu.txt
+#
+# Index options are GLOBAL in pip (they apply to the whole resolution, not to
+# the lines below them). PyPI stays the primary index; the PyTorch CPU channel
+# is an *extra* index, and the `+cpu` / `+pt28cpu` local version labels make
+# torch and torch-scatter resolvable only from the intended channel.
+# ============================================================================
+--extra-index-url https://download.pytorch.org/whl/cpu
+--find-links https://data.pyg.org/whl/torch-2.8.0+cpu.html
+# never fall back to a source build of torch-scatter (it would need a compiler
+# and take ~20 min); fail fast instead
+--only-binary torch-scatter
+
+-r requirements-app.txt
+
+torch==2.8.0+cpu
+torch-scatter==2.1.2+pt28cpu
