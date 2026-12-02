@@ -12,6 +12,16 @@
 !docker/
 !proteoform_analyzer/
 
+# --- Hugging Face Spaces build inputs -----------------------------------------
+# The Space builder uses this repository as its Docker build context and
+# bind-mounts these files from it (pip/apt steps). Denying them makes the Space
+# build fail with: failed to calculate checksum of ref ...:
+# "/requirements.txt": not found. They are tiny and the local Dockerfile never
+# COPYs them, so re-including them does not change the local image.
+!requirements.txt
+!pre-requirements.txt
+!packages.txt
+
 # --- prune inside the re-included trees --------------------------------------
 # VCS metadata, Python caches, machine-specific virtualenvs (the RFantibody
 # .venv is recreated by `uv sync --frozen` at build time)

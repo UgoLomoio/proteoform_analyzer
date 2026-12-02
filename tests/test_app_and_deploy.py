@@ -127,3 +127,35 @@ def test_deploy_script_never_touches_source_git(tmp_path):
     assert "keep-me" in _git(src, "branch")
     assert (src / "proteoform_analyzer" / "sub" / ".git").is_dir()
     assert "space" not in _git(src, "remote")
+
+
+def _dockerignore_excludes(path: str) -> bool:
+    """Evaluate .dockerignore for one root-level path (last matching rule wins)."""
+    import fnmatch
+    excluded = False
+    for raw in (REPO / ".dockerignore").read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        neg = line.startswith("!")
+        pat = line[1:] if neg else line
+        pat = pat.strip("/")
+        pats = [pat] + ([pat[3:]] if pat.startswith("**/") else [])
+        if any(fnmatch.fnmatchcase(path, p) for p in pats):
+            excluded = not neg
+    return excluded
+
+
+@pytest.mark.parametrize("name", ["requirements.txt", "pre-requirements.txt",
+                                  "packages.txt", "app.py"])
+def test_dockerignore_keeps_space_build_inputs(name):
+    """The HF Space builder uses the repo as Docker context and bind-mounts
+    requirements.txt / pre-requirements.txt / packages.txt from it; a
+    default-deny .dockerignore that drops them fails the Space build with
+    '"/requirements.txt": not found' (Space BUILD_ERROR, 2026-12-02)."""
+    assert not _dockerignore_excludes(name)
+
+
+def test_dockerignore_still_denies_manuscripts():
+    assert _dockerignore_excludes("main.pdf")
+    assert _dockerignore_excludes("submission")
